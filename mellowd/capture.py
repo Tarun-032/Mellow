@@ -328,16 +328,15 @@ def window_on_monitor(monitor: dict) -> tuple[int, str, str]:
         )
 
         @callback_t
-        def visit(hwnd, _):
+        def visit(hwnd, focused):
             if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
                 return True
-            length = user32.GetWindowTextLengthW(hwnd)
-            if length <= 0:
-                return True
+            length = max(0, user32.GetWindowTextLengthW(hwnd))
             title_buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, title_buf, length + 1)
             title = title_buf.value.strip()
-            if not title:
+            # Some apps (Voicebox) have no title; trust that only for the focused window.
+            if not title and not focused:
                 return True
             class_buf = ctypes.create_unicode_buffer(256)
             user32.GetClassNameW(hwnd, class_buf, len(class_buf))
@@ -390,7 +389,7 @@ def window_on_monitor(monitor: dict) -> tuple[int, str, str]:
         user32.GetForegroundWindow.restype = hwnd_t
         foreground_hwnd = user32.GetForegroundWindow()
         if foreground_hwnd:
-            visit(foreground_hwnd, 0)
+            visit(foreground_hwnd, 1)
         if found:
             return found[0]
         user32.EnumWindows(visit, 0)
