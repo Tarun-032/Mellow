@@ -1291,6 +1291,7 @@ export default function Settings() {
                     <p>&ldquo;Click File and then Save as.&rdquo;</p>
                     <p>&ldquo;Click the message box and write that I will be ten minutes late.&rdquo;</p>
                     <p>&ldquo;Open a new tab and search for train times.&rdquo;</p>
+                    <p className="field-note">Needs a capable model that can read images. Claude Code and Codex work well; with an API key, small &ldquo;lite&rdquo; or &ldquo;mini&rdquo; models tend to skip steps or wander.</p>
                     <p className="field-note">Mellow presses only Enter, Escape and a few shortcuts (save, new tab, close tab, select all, copy, paste, undo). It will not act on apps that run as administrator. Talk over Mellow to stop it at any step.</p>
                   </div>
                 </details>

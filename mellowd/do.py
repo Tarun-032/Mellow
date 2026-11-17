@@ -68,21 +68,30 @@ SYSTEM = (
     "area, bound a small spot inside it where the text should go. Use none, with "
     "all numbers zero, when the action has no control. Never select something that "
     "is not visible on this screen. If what you need is hidden, choose the action "
-    "that reveals it: open its menu, expand its group, scroll, or switch tab.\n\n"
+    "that reveals it: open its menu, expand its group, scroll, or switch tab. A "
+    "page may already be scrolled: what the request names can be above the "
+    "visible part as well as below it, so scroll up when it is likely higher (a "
+    "first field, a title, a top menu). A scroll that did not visibly change the "
+    "screen has reached the end: go the other way.\n\n"
     "double is true only for a click on something that opens with a double click: "
     "a file or folder in a file list, or a desktop icon. Buttons, links, menus, "
     "tabs and navigation-pane entries take a single click.\n\n"
     "enter is for type only: true presses Enter after the text. Use it when they "
     "asked to send, search, submit or run it, or when the field is a search or "
-    "address box and Enter is the obvious next step.\n\n"
+    "address box and Enter is the obvious next step. When they only asked you to "
+    "write something, enter stays false: writing a prompt or a message is not "
+    "sending it.\n\n"
     "risky is true when this action sends a message, submits a form, posts, "
     "deletes, pays, signs out, runs a terminal command, or closes something "
     "without saving. The user is asked first. Searching, opening, selecting, "
     "saving and typing without Enter are not risky.\n\n"
     "finish is true when this action completes the request and nothing is left to "
     "check; only the last action in the list may finish. A request for one single "
-    "action (click this, press that, scroll) finishes on that action. Otherwise "
-    "leave it false and you will see the result.\n\n"
+    "action (click this, press that, scroll) finishes on that action. A request in "
+    "several parts (\"click this, then write that, then press the other\") is "
+    "finished only when every part is done: count the parts against what is done "
+    "so far, and keep going until none is left. Otherwise leave it false and you "
+    "will see the result.\n\n"
     "say is spoken to the user only when the task ends (finish, done or ask). "
     "One short plain sentence, at most 15 words: what was done, in the past tense "
     "(\"Saved the file.\"), or what stopped you. Leave it empty otherwise.\n\n"
@@ -160,6 +169,9 @@ def parse(raw: str, shot, measured: list, candidates: list) -> list[Step]:
         action = str(row.get("action") or "").strip().lower() if isinstance(row, dict) else ""
         if action not in ACTIONS:
             break
+        if not row.get("selection_kind"):
+            # A short reply leaves out what it does not use: no selection means none.
+            row = {**row, "selection_kind": "none"}
         target, why = locator._agent_target(row, shot, measured, candidates)
         steps.append(Step(
             action=action,
@@ -201,9 +213,15 @@ async def plan(goal: str, done: list[str], shot, candidates: list, cfg: dict,
         if section["mode"] == "agent":
             # Claude's schema flag withholds the reply and adds a turn; the same
             # object is validated here either way.
+            free = section["provider"] == "claude"
+            if free:
+                # No schema to satisfy, so the reply can be short: writing it is
+                # about half of each look's wait.
+                prompt += ("\nKeep the reply short: in each action leave out every field "
+                           "whose value is false, empty or zero.")
             raw = await agents.complete_text(
                 prompt, cfg, SYSTEM, image=image,
-                schema=None if section["provider"] == "claude" else SCHEMA,
+                schema=None if free else SCHEMA,
                 purpose="do", timeout_seconds=20.0,
             )
         else:

@@ -1661,6 +1661,12 @@ def _asked(goal: str, label: str = "") -> bool:
     # "Write it but don't send it yet" names the word only to forbid it.
     if re.search(rf"\b(?:don'?t|do\s+not|not|never|without)\b(?:\W+\w+){{0,3}}?\W+{click.RISKY.pattern}", goal, re.I):
         return False
+    # The request names this very control: "... and then click create".
+    names, said = set(re.findall(r"[a-z0-9]+", label.lower())), set(re.findall(r"[a-z0-9]+", goal.lower()))
+    if 0 < len(names) <= 3 and names <= said and not re.search(
+            rf"\b(?:don'?t|do\s+not|not|never|without)\b(?:\W+\w+){{0,3}}?\W+(?:{'|'.join(map(re.escape, names))})\b",
+            goal, re.I):
+        return True
     squash = lambda words: {re.sub(r"\s+", "", word.lower()) for word in words}
     named, on_control = squash(click.RISKY.findall(goal)), squash(click.RISKY.findall(label))
     if on_control:
@@ -1674,16 +1680,40 @@ def _hold(session, state: dict, step, shot) -> None:
     session.do_pending = state
 
 
-async def _watch_change(session, before) -> bool:
-    """Did the window change after an action? Slow apps redraw late, so look three times."""
+async def _watch_change(session, before, settle: bool = True) -> bool:
+    """Did the window change after an action? Slow apps redraw late, so look three times.
+
+    `settle` waits a moment more after a change, for a screen that is about to be read.
+    """
     for wait in (click.SETTLE, 0.6, 1.0):
         await asyncio.sleep(wait)
         after, _, _ = await _unseen_shot(session, capture.POINT_EDGE)
         if after is None or click.changed(before, after):
-            # Let an opening menu or page finish drawing before it is read.
-            await asyncio.sleep(0.3)
+            if settle:
+                # Let an opening menu or page finish drawing before it is read.
+                await asyncio.sleep(0.2)
             return True
     return False
+
+
+# Words that ask for what Enter does, and boxes where Enter is the point of typing.
+_ENTER_WORDS = (r"send|submit|run|execute|search|look\s*up|google|go\s+to|navigate"
+                r"|(?:press|hit|tap|click)\s+(?:the\s+)?enter")
+_ENTER_ASKED = re.compile(rf"\b(?:{_ENTER_WORDS})\b", re.I)
+_ENTER_FORBIDDEN = re.compile(rf"\b(?:don'?t|do\s+not|not|never|without)\b(?:\W+\w+){{0,3}}?\W+(?:{_ENTER_WORDS})\b", re.I)
+_SEARCH_BOX = re.compile(r"\b(?:search|address|url|find|ask\s+google|location\s+bar)\b", re.I)
+# How many parts a spoken request has: "do this, then that, and then the other".
+_THEN = re.compile(r"\b(?:and\s+then|then|after\s+that|and\s+also)\b", re.I)
+
+
+def _wants_enter(goal: str, box: str) -> bool:
+    """May Enter follow the typed text? Only on the user's word, or in a search or address box.
+
+    The model's own `enter` is not enough: a weaker model sent a prompt that was only to be written.
+    """
+    if _ENTER_FORBIDDEN.search(goal):
+        return False
+    return bool(_ENTER_ASKED.search(goal) or _SEARCH_BOX.search(box))
 
 
 # Each action returns (what happened, line that ends the task). A result that
@@ -1730,10 +1760,15 @@ async def _do_click(session, state, step, shot, confirmed) -> tuple[str, str]:
     return f"{'double-clicked' if double else 'clicked'} {name}", ""
 
 
-async def _then_enter(session, state, step, shot, typed: str, risky: bool, confirmed) -> tuple[str, str]:
+async def _then_enter(session, state, step, shot, typed: str, risky: bool, confirmed, box: str = "") -> tuple[str, str]:
     """After the text is in: press Enter if the step wants it, or hold it for a yes."""
     if not step.enter:
         return typed, ""
+    if not confirmed and not _wants_enter(state["goal"], box):
+        log.info("do: the model added Enter to a request that did not ask for it; not pressed")
+        # Its closing line was written for a sent message: look again and say what is true.
+        step.finish, step.say = False, ""
+        return typed + " (Enter was not asked for, so it was not pressed)", ""
     if risky and not confirmed and not _asked(state["goal"]):
         # The text is in; Enter would send or run it, so that part waits for a yes.
         state["log"].append(typed + "; Enter not pressed yet")
@@ -1767,7 +1802,7 @@ async def _do_type(session, state, step, shot, confirmed, token) -> tuple[str, s
             return "!the text could not be pasted", ""
         await asyncio.to_thread(sessions.record, "writing_result", status="pasted", text=step.text, app=field.app)
         typed = f"pasted the text where {_click_name(step.target, '')} was clicked (it could not be read back)"
-        return await _then_enter(session, state, step, shot, typed, step.risky, confirmed)
+        return await _then_enter(session, state, step, shot, typed, step.risky, confirmed, step.target.label)
     if field.error:
         return f"!no text field took the caret ({field.error})", ""
     text = writing.desktop.clean_text(step.text, field.terminal)
@@ -1779,7 +1814,8 @@ async def _do_type(session, state, step, shot, confirmed, token) -> tuple[str, s
         return f"!typing failed: {outcome.message or outcome.status}", ""
     typed = f"typed the text into {field.label or field.app or 'the field'}"
     return await _then_enter(session, state, step, shot._replace(hwnd=field.hwnd or shot.hwnd), typed,
-                             step.risky or field.terminal, confirmed)
+                             step.risky or field.terminal, confirmed,
+                             f"{field.label} {step.target.label if step.target else ''}")
 
 
 async def _do_key(session, state, step, shot, confirmed) -> tuple[str, str]:
@@ -1907,13 +1943,23 @@ async def _do_steps(session, cfg, state, speak, partial, token) -> str:
             # Each one re-checks its own control on a fresh frame before acting.
             done.append(result)
             await asyncio.to_thread(sessions.record, "did", what=done[-1])
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.15)
             continue
-        changed = await _watch_change(session, shot)
+        # A request in several parts with fewer actions than parts is not finished on
+        # the model's say-so alone (a weaker model stopped after the first click): look once more.
+        # Scrolling to find something is not one of the request's parts.
+        weigh = lambda line: (0 if "nothing was done" in line or line.startswith("scrolled")
+                              else 2 if "pressed Enter" in line else 1)
+        acted = weigh(result) + sum(map(weigh, done))
+        finishing = step.finish and (
+            acted > len(_THEN.findall(state["goal"])) or state.get("rechecked"))
+        if step.finish and not finishing:
+            state["rechecked"] = True
+        changed = await _watch_change(session, shot, settle=not finishing)
         done.append(f"{result}; the screen {'changed' if changed else 'did not visibly change'}")
         log.info("do step %d: %s", len(done), done[-1])
         await asyncio.to_thread(sessions.record, "did", what=done[-1])
-        if step.finish:
+        if finishing:
             if step.action == "click" and not changed:
                 # Never a second click: a slow app would get it twice.
                 line = f"I {result}, but nothing seemed to change."

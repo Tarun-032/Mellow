@@ -19,7 +19,7 @@ RISKY = re.compile(
 OFF = "That's switched off right now, so I left it alone."
 
 # How long the app gets to react before the result is checked.
-SETTLE = 0.4
+SETTLE = 0.25
 
 
 def risky(label: str) -> bool:
