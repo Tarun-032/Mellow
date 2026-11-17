@@ -267,11 +267,12 @@ _STEP_SCHEMA = {
         "visual_top": {"type": "integer", "minimum": 0, "maximum": 1000},
         "visual_right": {"type": "integer", "minimum": 0, "maximum": 1000},
         "visual_bottom": {"type": "integer", "minimum": 0, "maximum": 1000},
+        "tag": {"type": "string"},
         "spoken_answer": {"type": "string"},
     },
     "required": [
         "selection_kind", "selection_index", "visual_left", "visual_top",
-        "visual_right", "visual_bottom",
+        "visual_right", "visual_bottom", "tag",
         "spoken_answer",
     ],
     "additionalProperties": False,
@@ -771,7 +772,7 @@ def _agent_spoken(raw: str, target: point.Target | None, floor: int = 4) -> str:
 
 # A selection field whose value is complete: the number or word is followed by
 # the next separator, so "visual_bottom":40 is not read while 409 is arriving.
-_EARLY_FIELD = re.compile(r'"(selection_kind|selection_index|visual_left|visual_top|visual_right|visual_bottom)"'
+_EARLY_FIELD = re.compile(r'"(selection_kind|selection_index|visual_left|visual_top|visual_right|visual_bottom|tag)"'
                           r'\s*:\s*("[^"]*"|-?\d+(?:\.\d+)?)\s*[,}]')
 
 
@@ -830,7 +831,11 @@ def early_choice(text: str) -> str | None:
             name: json.loads(value)
             for name, value in _EARLY_FIELD.findall(text[start:end])
         }
-        if len(fields) < 6:
+        if len(fields.keys() - {"tag"}) < 6:
+            continue
+        # The tag is written next, a few words on: wait for it so the early bone
+        # carries its label, unless the reply has moved on without one.
+        if "tag" not in fields and '"spoken_answer"' not in text[start:end]:
             continue
         if str(fields["selection_kind"]).strip().lower() in {"element", "visual"}:
             return json.dumps(fields)
@@ -902,10 +907,14 @@ async def _visual_agent_locate_and_answer(
         "same control. Each step's spoken_answer is one sentence about that step's "
         "control alone, in the order given - 'first...', 'then...'; never list the "
         "other steps' controls in it, because each sentence is said while the "
-        "pointer is on its own control. Return exactly one JSON object, "
-        '{"steps": [ ... ]}, each step having these fields: selection_kind, '
-        "selection_index, visual_left, visual_top, visual_right, visual_bottom, "
-        "spoken_answer.\n"
+        "pointer is on its own control. Each step also has a tag: one to four "
+        "words written on the pointer itself, saying what this thing is or what to "
+        "do with it, such as 'Click here', 'Type your reply', 'Open More', 'The "
+        "hypotenuse' or 'x + y'. Never a sentence; the explanation stays in "
+        "spoken_answer. Leave tag empty for a step with no control. Return exactly "
+        'one JSON object, {"steps": [ ... ]}, each step having these fields: '
+        "selection_kind, selection_index, visual_left, visual_top, visual_right, "
+        "visual_bottom, tag, spoken_answer.\n"
         f"Measured controls:\n{listing}"
     )
     early: list[point.Target] = []
@@ -916,6 +925,7 @@ async def _visual_agent_locate_and_answer(
         choice = early_choice(text)
         target = _agent_target(choice, shot, measured, candidates)[0] if choice else None
         if target is not None:
+            target = replace(target, tag=_tag(json.loads(choice)))
             early.append(target)
             on_choice(target)
 
@@ -1012,9 +1022,20 @@ def _beats(
             # The cap is reached. That is a limit, not a failure, so keep
             # reading: a handover beat after the last bone still belongs.
             continue
+        target = replace(target, tag=_tag(step))
         beats.append((target, _agent_spoken(step, target, floor=4 if not bones else 3)))
         bones.append(target)
     return tuple(beats), first
+
+
+# The bone's bubble holds a few words; anything longer is left to the fallback.
+MAX_TAG = 28
+
+
+def _tag(step) -> str:
+    """The step's short label for the bone, or '' when it gave none that fits."""
+    words = " ".join(str(step.get("tag") or "").split()) if isinstance(step, dict) else ""
+    return words if 0 < len(words) <= MAX_TAG else ""
 
 
 def narration(result: GroundedResult, target, answer: str):

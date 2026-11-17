@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, emitTo, listen } from "@tauri-apps/api/event";
 import { PomodoroPanel, ReminderPanel } from "./Panels";
@@ -105,7 +105,7 @@ export default function Pet() {
     dismissResearch,
     retryResearch,
     setDrawingAllowed,
-    drawingPen,
+    drawnArea,
   } = useSocket();
   const meeting = useMeeting();
   const meetingActive = Boolean(meeting.status?.active);
@@ -141,6 +141,8 @@ export default function Pet() {
           ? "awake"
           : "sleep";
   const hold = useRef(holdMode);
+  // Mid-turn (thinking, looking, speaking), as the nap timer sees it.
+  const busy = useRef(false);
   const naps = useRef<number[]>([]);
   // Survive StrictMode remounts.
   const held = useRef(false);
@@ -154,6 +156,9 @@ export default function Pet() {
     naps.current = [
       // Clear before sleep.
       setTimeout(() => {
+        // Still busy (a task longer than a minute): start the wait again. Falling
+        // asleep here told the sidecar to stop, which cancelled the task mid-way.
+        if (busy.current) return wake();
         setNap("yawn");
         if (hold.current !== "awake") clear();
       }, yawnAt),
@@ -180,6 +185,7 @@ export default function Pet() {
 
   // Sidecar activity wakes Mellow.
   useEffect(() => {
+    busy.current = state !== "idle";
     wake();
   }, [state, wake]);
 
@@ -519,7 +525,32 @@ export default function Pet() {
     ? bonePlacement(point, window.innerWidth, window.innerHeight)
     : null;
   const remotePointing = Boolean(pointing && point?.monitor);
-  const remoteDialogue = Boolean(remotePointing && landed && said);
+  // Mellow's own bubble must never sit on what the bone or the pen is showing. When
+  // it would, it hides, and the short label there plus the voice carry the turn.
+  const [covering, setCovering] = useState(false);
+  useLayoutEffect(() => {
+    const bubble = motion.bubbleRef.current?.parentElement?.getBoundingClientRect();
+    const ratio = window.devicePixelRatio || 1;
+    // Only a target on the screen this window covers can be under the bubble.
+    const here = (monitor?: { left: number; top: number }) => !monitor
+      || (Math.abs(window.screenX * ratio - monitor.left) < 8 && Math.abs(window.screenY * ratio - monitor.top) < 8);
+    let area: [number, number, number, number] | null = null;
+    if (drawnArea && here(drawnArea.monitor)) {
+      const [left, top, right, bottom] = drawnArea.box, { monitor } = drawnArea;
+      // Room on each side for the pen's caption.
+      area = [(left - monitor.left) / ratio - 300, (top - monitor.top) / ratio - 50,
+        (right - monitor.left) / ratio + 300, (bottom - monitor.top) / ratio + 50];
+    } else if (spot && here(point?.monitor)) {
+      // The bone and its short tag.
+      area = [spot.x - 240, spot.y - 70, spot.x + 260, spot.y + 90];
+    }
+    setCovering(Boolean(bubble && area && bubble.left < area[2] && bubble.right > area[0]
+      && bubble.top < area[3] && bubble.bottom > area[1]));
+  }, [said, drawnArea, spot?.x, spot?.y, point, state, motion.bubbleRef]);
+
+  // The bone carries only its short tag; the sentence is in Mellow's own bubble.
+  const tag = point?.tag ?? "";
+  const remoteDialogue = Boolean(remotePointing && landed && tag);
 
   useEffect(() => {
     const revision = ++dialogueRevision.current;
@@ -527,8 +558,8 @@ export default function Pet() {
       // Open dialogue before text.
       const payload: GuideDialogue | null = remoteDialogue && spot
         ? {
-            text: said,
-            error: error !== "",
+            text: tag,
+            error: false,
             side: spot.side,
             lift: spot.lift,
           }
@@ -556,7 +587,7 @@ export default function Pet() {
     void update().catch((error) =>
       console.error("[mellow] guide dialogue update failed:", error),
     );
-  }, [remoteDialogue, point, said, error, spot?.side, spot?.lift]);
+  }, [remoteDialogue, point, tag, spot?.side, spot?.lift]);
 
   return (
     <div className="stage">
@@ -568,13 +599,9 @@ export default function Pet() {
             transform: `translate3d(${Math.round(spot.x)}px, ${Math.round(spot.y)}px, 0)`,
           }}
         >
-          {said && landed && (
+          {tag && landed && (
             <div className={`bubble bubble--bone is-${spot.side} is-${spot.lift}`}>
-              <div
-                className={`bubble__text${error ? " bubble__text--error" : ""}`}
-              >
-                {said}
-              </div>
+              <div className="bubble__text">{tag}</div>
             </div>
           )}
         </div>
@@ -677,11 +704,12 @@ export default function Pet() {
             )}
           </div>
         )}
-        {/* Bubble only when awake, no panel, not pointing. */}
-        {!panel && !writingPanel && !quiet && !pointing && !drawingPen && pose === "awake" &&
+        {/* Bubble only when awake and no panel. It stays up while the bone points or
+            draws: the bone shows a short tag, the sentence belongs here. */}
+        {!panel && !writingPanel && !quiet && pose === "awake" &&
           // Hide empty dialogue.
           (state === "thinking" || state === "looking" || said) && (
-          <div className="bubble">
+          <div className="bubble" style={covering ? { visibility: "hidden" } : undefined}>
             {(state === "thinking" || state === "looking") && !said ? (
               <div
                 className="bubble__dots"

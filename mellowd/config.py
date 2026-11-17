@@ -193,6 +193,8 @@ DEFAULTS = {
     "ai_enabled": True,
     "writing_enabled": False,
     "drawing_enabled": False,
+    # "Click save": one real left click on a pointed-at control, off by default.
+    "click_enabled": False,
     # "Research X": one web-searching model call, shown as a parked bone and a card.
     "research_enabled": True,
     # Long-term memory of the user: saved notes in answers plus background learning.
@@ -335,6 +337,8 @@ def validate(candidate: dict) -> dict:
         raise ValueError("writing_enabled must be true or false")
     if not isinstance(cfg.get("drawing_enabled"), bool):
         raise ValueError("drawing_enabled must be true or false")
+    if not isinstance(cfg.get("click_enabled"), bool):
+        raise ValueError("click_enabled must be true or false")
     if not isinstance(cfg.get("research_enabled"), bool):
         raise ValueError("research_enabled must be true or false")
     if not isinstance(cfg.get("memory_enabled"), bool):

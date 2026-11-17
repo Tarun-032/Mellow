@@ -226,7 +226,9 @@ def _cloud_transcribe(audio: np.ndarray, section: dict) -> str:
         url,
         headers=headers,
         files={"file": ("speech.wav", wav.encode(audio, SAMPLE_RATE), "audio/wav")},
-        data={"model": section["model"], "response_format": "json"},
+        # English, as the local models are: left to guess, a short phrase came
+        # back in another script ("open ChatGPT" in Devanagari).
+        data={"model": section["model"], "response_format": "json", "language": "en"},
         timeout=CLOUD_TIMEOUT,
     )
     if not response.is_success:

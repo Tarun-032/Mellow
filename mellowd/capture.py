@@ -4,8 +4,35 @@ import ctypes
 import ctypes.wintypes
 import logging
 import re
+import threading
 
 from mellowd import config
+
+_UIA_FIRST = threading.Lock()
+_uia_started = False
+
+
+def uia_first() -> None:
+    """Make this process's first accessibility call on its own.
+
+    Two threads starting UI Automation together (the focused-field lookup and the
+    window read of a turn's first seconds) left one blocked for good in
+    ControlFromHandle. Every later call skips this.
+    """
+    global _uia_started
+    if _uia_started:
+        return
+    with _UIA_FIRST:
+        if _uia_started:
+            return
+        try:
+            import uiautomation as auto
+
+            with auto.UIAutomationInitializerInThread(debug=False):
+                auto.GetRootControl()
+        except Exception:
+            pass
+        _uia_started = True
 
 log = logging.getLogger(__name__)
 
@@ -191,6 +218,46 @@ def wants_action(text: str) -> bool:
     if WHERE_RE.search(text) or ASKS_HOW.search(text):
         return False
     return bool(DO_RE.search(text))
+
+
+# Words in front of an order: "hey Mellow, can you please just ...".
+_POLITE = r"""(?:(?:hey\s+)?mellow\W+)?
+    (?:(?:please|can\s+you|could\s+you|would\s+you|will\s+you|just|now|okay|ok|go\s+ahead\s+and|go\s+and
+        |help\s+me(?:\s+to)?|i(?:\s+would|'d)?\s+(?:want|need|like)\s+(?:you\s+)?to|let'?s|you\s+can)\W+)*"""
+_STEP = r"double[\s-]?click|right[\s-]?click|click|press|tap|hit|select|scroll|save|close|send|submit|paste"
+# An order to operate what is on screen ("click save", "close this tab", "scroll
+# down"), or any request that chains a second step ("... and then click send").
+OPERATE_RE = re.compile(
+    rf"""^\W*{_POLITE}(?:{_STEP}|push|fill|copy|undo|tick|untick|uncheck|toggle|minimi[sz]e|maximi[sz]e|expand|collapse)\b
+      | \b(?:and|then)\s+(?:then\s+)?(?:{_STEP}|choose|pick|type|write|search|open|enter)\b""", _F)
+# "Open the new tab" may be an app on this machine or a control on screen; the
+# caller sends it to the screen only when nothing installed goes by that name.
+OPEN_RE = re.compile(rf"^\W*{_POLITE}(?:open|launch|bring\s+up|play|pause|resume|go\s+to|switch\s+to)\b", _F)
+
+
+# "Click" anywhere in a request that is not a question or a complaint is an order
+# too: "can you open the downloads by clicking it".
+_CLICK_ANYWHERE = re.compile(r"\b(?:double[\s-]?|right[\s-]?)?click(?:ing)?\b", _F)
+_NOT_AN_ORDER = re.compile(
+    r"""^\W*(?:what|where|which|why|how|when|who|should|shall|do\s+i|does|did|is|are|am|was|if)\b
+      | \b(?:can'?t|cannot|couldn'?t|unable|won'?t|doesn'?t|don'?t|didn'?t|not)\b""", _F)
+
+
+def wants_do(text: str) -> bool:
+    """A spoken order to use the computer, never a question about how or where."""
+    found = OPERATE_RE.search(text)
+    if not found:
+        found = _CLICK_ANYWHERE.search(text)
+        if not found or _NOT_AN_ORDER.search(text[:found.start()]):
+            return False
+    # "How do I ..." anywhere asks to be shown. "Where" and "which" count only
+    # before the order: "fill the ones which are required" is still an order.
+    return not (ASKS_HOW.search(text) or WHERE_RE.search(text[:found.start()]))
+
+
+def maybe_do(text: str) -> bool:
+    """An opening verb that could mean something on screen."""
+    return bool(OPEN_RE.search(text)) and not (WHERE_RE.search(text) or ASKS_HOW.search(text))
 
 
 # A leading research verb is asked of Mellow, even with a text field focused.
@@ -432,6 +499,50 @@ def window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
         return (left, top, width, height) if width > 0 and height > 0 else None
     except Exception:
         return None
+
+
+def elevated(pid: int) -> bool:
+    """Runs as administrator. A process that cannot be asked counts as one."""
+    import ctypes.wintypes as W
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+    kernel.OpenProcess.restype = W.HANDLE
+    kernel.CloseHandle.argtypes = [W.HANDLE]
+    advapi.OpenProcessToken.argtypes = [W.HANDLE, W.DWORD, ctypes.POINTER(W.HANDLE)]
+    advapi.GetTokenInformation.argtypes = [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD, ctypes.POINTER(W.DWORD)]
+    process = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not process:
+        return True
+    try:
+        token = W.HANDLE()
+        if not advapi.OpenProcessToken(process, 8, ctypes.byref(token)):  # TOKEN_QUERY
+            return True
+        try:
+            value, size = W.DWORD(), W.DWORD()
+            advapi.GetTokenInformation(token, 20, ctypes.byref(value), ctypes.sizeof(value), ctypes.byref(size))  # TokenElevation
+            return bool(value.value)
+        finally:
+            kernel.CloseHandle(token)
+    finally:
+        kernel.CloseHandle(process)
+
+
+def above_us(hwnd: int) -> bool:
+    """An administrator window while Mellow is not: Windows blocks reading and input."""
+    import ctypes.wintypes as W
+    import os
+
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetForegroundWindow.restype = ctypes.c_void_p
+        user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(W.DWORD)]
+        pid = W.DWORD()
+        user32.GetWindowThreadProcessId(hwnd or user32.GetForegroundWindow(), ctypes.byref(pid))
+        return bool(pid.value) and elevated(pid.value) and not elevated(os.getpid())
+    except Exception:
+        return False
 
 
 def frame(monitor: dict | None = None):

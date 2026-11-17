@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from collections import deque
 from dataclasses import dataclass
 
-from mellowd import perf
+from mellowd import capture, perf
 
 log = logging.getLogger(__name__)
 
@@ -116,6 +116,8 @@ class Target:
     # Visual media is measured separately from controls; it is not clickable
     # merely because UIA exposes an image rectangle.
     is_image: bool = False
+    # The model's one to four words for the bone itself ("Type here", "x + y").
+    tag: str = ""
 
 
 # OCR whitespace is unreliable, so matching uses alphanumerics only.
@@ -307,8 +309,13 @@ def uia_candidates(hwnd: int = 0) -> tuple[list[tuple], tuple | None]:
     except Exception:
         log.warning("uiautomation is not installed; the exact tier is off")
         return [], None
+    if capture.above_us(hwnd):
+        # Reading an administrator window's controls hangs for minutes; OCR still works.
+        log.info("uia skipped: the window runs as administrator")
+        return [], None
     out = []
     page = None
+    capture.uia_first()
     try:
         # uiautomation owns CoInitialize
         with auto.UIAutomationInitializerInThread(debug=False):

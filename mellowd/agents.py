@@ -59,24 +59,26 @@ VISUAL_LOCATOR_TEMPLATE = (
     + "\n" + llm.CONTINUATION
     + "\n\n"
     "Good, three controls:\n"
-    '{"steps":[{"selection_kind":"element","selection_index":4,...,'
+    '{"steps":[{"selection_kind":"element","selection_index":4,...,"tag":"Import media",'
     '"spoken_answer":"To get started with editing, first click this button to '
     'import your media,"},'
-    '{"selection_kind":"visual","selection_index":0,...,'
+    '{"selection_kind":"visual","selection_index":0,...,"tag":"Drop clips here",'
     '"spoken_answer":"then drag and drop those clips into the timeline here,"},'
-    '{"selection_kind":"element","selection_index":12,...,'
+    '{"selection_kind":"element","selection_index":12,...,"tag":"Press play",'
     '"spoken_answer":"and press play up here to watch it back."}]}\n\n'
     "Good, one control:\n"
-    '{"steps":[{"selection_kind":"element","selection_index":7,...,'
+    '{"steps":[{"selection_kind":"element","selection_index":7,...,"tag":"Text styles",'
     '"spoken_answer":"That is the styles dropdown, and it changes the style of '
     'whatever text you have selected."}]}\n\n'
     "Good, a handover the moment earned:\n"
-    '{"steps":[{"selection_kind":"element","selection_index":2,...,'
+    '{"steps":[{"selection_kind":"element","selection_index":2,...,"tag":"Open File",'
     '"spoken_answer":"Open the File menu here,"},'
-    '{"selection_kind":"element","selection_index":9,...,'
+    '{"selection_kind":"element","selection_index":9,...,"tag":"Pick Export",'
     '"spoken_answer":"then pick Export near the bottom of it."},'
-    '{"selection_kind":"say","selection_index":0,...,'
+    '{"selection_kind":"say","selection_index":0,...,"tag":"",'
     '"spoken_answer":"The export dialog takes a few seconds to appear."}]}\n\n'
+    "The tag is the one to four words written on the pointer itself; the "
+    "sentence is spoken and shown beside you, never on the pointer.\n\n"
     'Bad: "Click the styles dropdown to change the text style. Click the text '
     'color icon to change the text color. Let me know once you have done '
     'that." Three unconnected commands and a stock sign-off, not one '
@@ -1725,6 +1727,9 @@ class AgentRuntimeManager:
                     display = str(self.section.get("model") or config.AGENT_PRESETS["claude"]["label"])
                     answer_system = raw_system.replace("{model}", display)
                     specs = {"answer": (answer_system, None), **_PROFILE_SPECS}
+                    if not cfg.get("click_enabled"):
+                        # No spare process for an ability that is switched off.
+                        specs.pop("do", None)
                     async def prepare_one(purpose, system, schema):
                         # Same helper the live request uses, or the signatures
                         # diverge and this prepared worker is never found.

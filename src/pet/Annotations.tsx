@@ -97,7 +97,8 @@ export default function Annotations() {
       if (text !== activeCaption) {
         activeCaption = text;
         let readable = text;
-        const textWidth = Math.max(8, Math.min(194, right - left - 32));
+        // Labels are asked to stay under 28 characters; the room for 40 keeps a long one whole.
+        const textWidth = Math.max(8, Math.min(290, right - left - 32));
         while (readable.length && (context?.measureText(readable).width ?? readable.length * 9) > textWidth) readable = readable.slice(0, -1);
         if (readable !== text) readable = readable.trimEnd() + "…";
         boxWidth = Math.min(Math.max(48, (context?.measureText(readable).width ?? readable.length * 9) + 20), Math.max(1, right - left - 12));

@@ -14,6 +14,8 @@ log = logging.getLogger("mellowd.visual")
 
 MAX_BEATS = 8
 MAX_TEXT = 600
+# A caption beside the pen or the bone: a few words, never a sentence.
+SHORT_LABEL = 28
 MAX_NARRATION = 4000
 HISTORY_CHARS = 3000
 HISTORY_MESSAGES = 6
@@ -432,6 +434,12 @@ target to claim measured control evidence or identity across beats.
 Every mark has kind,target,points,text,color (mint/amber/violet); text is empty
 except for labels (one to sixty characters). Shape text is ignored by the host;
 use a separate label mark when visible text is needed. No extra fields.
+A label is the short caption shown beside the pen while its beat is drawn: one to
+four words, at most 28 characters, naming the part or stating the term ('Hypotenuse
+c', 'Square on side a', 'a² + b² = c²'). Never a sentence and never the opening
+words of say: the spoken explanation is shown elsewhere, in full. Every beat that
+adds new ink carries one such label right after the first shape it names (more only
+where another rule asks for them); it counts as one of that beat's marks.
 Host-observed dynamic_regions are animated images. Their outer containers are
 stable, but inner vertices can move while you answer. Highlight the supplied whole
 container and explain the moving arrangement; do not trace its transient edges or
@@ -443,8 +451,8 @@ pane once in the first beat and explain it in words; later beats retain it and a
 no marks. Mark single lines only when the question is about those lines.
 Root has status,message,region,beats. ready: message empty, region empty, beats
 nonempty with at least one mark. point: message/region empty, exactly ONE replace
-beat with one rectangle/highlight/ellipse bounding the single target; optionally
-one label for its short bone caption. Its box is validated but no ink is drawn.
+beat with one rectangle/highlight/ellipse bounding the single target, and one
+label for its short bone caption. Its box is validated but no ink is drawn.
 plain: the full useful spoken answer in message, empty region/beats; no drawings
 needed. unavailable: a brief honest explanation of what cannot be read in message,
 empty region/beats. If an important detail is too small, refine: region
@@ -1330,7 +1338,13 @@ def parse(raw, shot, targets, *, page_bounds=None, prompt="", dynamic_regions=()
         observed_active = observed
         if active:
             validator.scene(active)
-        beats.append(Beat(say, list(active), len(old), drawn or fallback, tuple(observed)))
+        pointer = drawn or fallback
+        # The beat's own short label rides on its bone, should the bone be used.
+        tag = next((" ".join(str(m.get("text") or "").split()) for m in marks
+                    if isinstance(m, dict) and m.get("kind") == "label"), "")
+        if pointer is not None and 0 < len(tag) <= SHORT_LABEL:
+            pointer = replace(pointer, tag=tag)
+        beats.append(Beat(say, list(active), len(old), pointer, tuple(observed)))
     dropped = tuple(dropped)
     if any(beat.marks for beat in beats):
         return Plan("ready", "", [], beats, shot, dropped)

@@ -1,6 +1,7 @@
 """Focused Windows text insertion. No targeting clicks, Enter, or elevation."""
 
 import ctypes as C
+from contextlib import suppress
 from ctypes import wintypes as W
 from dataclasses import dataclass
 import io
@@ -289,6 +290,7 @@ def _read(auto) -> tuple[Target, object]:
 
 
 def snapshot() -> Target:
+    capture.uia_first()
     try:
         import uiautomation as auto
         with auto.UIAutomationInitializerInThread(debug=False):
@@ -404,7 +406,33 @@ class _Clipboard:
             self.user.DestroyWindow(self.window)
             raise RuntimeError("Could not preserve your clipboard. Copy the draft instead.")
         self.before = self.user.GetClipboardSequenceNumber()
+        # Plain text as a fallback: OLE cannot hand back data that an ordinary
+        # program placed once the clipboard has been emptied.
+        self.saved, self.pasted = self._text(), None
         return self
+
+    def _text(self) -> str | None:
+        """The plain text on the clipboard now, or None."""
+        user = self.user
+        kernel = C.WinDLL("kernel32", use_last_error=True)
+        user.GetClipboardData.argtypes = [W.UINT]
+        user.GetClipboardData.restype = W.HANDLE
+        kernel.GlobalLock.argtypes = [W.HGLOBAL]
+        kernel.GlobalLock.restype = C.c_void_p
+        kernel.GlobalUnlock.argtypes = [W.HGLOBAL]
+        if not user.OpenClipboard(self.window):
+            return None
+        try:
+            handle = user.GetClipboardData(13)
+            pointer = kernel.GlobalLock(handle) if handle else None
+            if not pointer:
+                return None
+            try:
+                return C.wstring_at(pointer)
+            finally:
+                kernel.GlobalUnlock(handle)
+        finally:
+            user.CloseClipboard()
 
     def set(self, text):
         user = self.user
@@ -440,6 +468,7 @@ class _Clipboard:
                     raise RuntimeError("Could not prepare the clipboard.")
                 owned = False
                 self.sequence = user.GetClipboardSequenceNumber()
+                self.pasted = text
             finally:
                 user.CloseClipboard()
         finally:
@@ -448,9 +477,25 @@ class _Clipboard:
 
     def __exit__(self, *_):
         try:
-            if self.sequence is not None and self.user.GetClipboardSequenceNumber() == self.sequence:
-                self.ole.OleSetClipboard(self.original)
-                self.ole.OleFlushClipboard()
+            # Put the user's clipboard back only while it still holds the draft. The
+            # sequence number cannot say so: Windows moves it again as the clipboard
+            # closes, so comparing it meant the clipboard was never restored.
+            # Only the text comes back. Handing the original OLE object back was tried
+            # here and fails for an ordinary program's data (it empties the clipboard
+            # and the flush raises), so a copied image or file is not restored.
+            if self.saved is not None and self.pasted is not None:
+                draft = self.pasted
+                # The receiving app can still have the clipboard open: try for half a second.
+                for _ in range(10):
+                    now = self._text()
+                    if now is not None and now != draft:
+                        break  # something else was copied meanwhile: leave it alone
+                    if now == draft:
+                        self.before = self.user.GetClipboardSequenceNumber()
+                        with suppress(Exception):
+                            self.set(self.saved)
+                            break
+                    time.sleep(0.05)
         finally:
             if self.original:
                 vtable = C.cast(self.original, C.POINTER(C.POINTER(C.c_void_p))).contents
@@ -579,3 +624,31 @@ def insert(target: Target, text: str, cancelled: threading.Event, previous: Inse
         if attempted:
             return Insertion("uncertain", "Paste attempted, but verification failed. Check the field; do not paste twice.")
         return Insertion("blocked", "This app or your clipboard could not be accessed safely. Copy the draft instead.")
+
+
+def paste(text: str, cancelled: threading.Event) -> bool:
+    """Paste with nothing to read back, for apps that publish their text box as a bare pane.
+
+    Only for a caller that has just clicked the box itself and checks the screen
+    afterwards. Never presses Enter. The clipboard is put back.
+    """
+    text = clean_text(text)
+    if not text or len(text) > LIMIT:
+        return False
+    try:
+        with _INPUT_LOCK:
+            user = _win()
+            deadline = time.monotonic() + 2
+            while any(user.GetAsyncKeyState(k) & 0x8000 for k in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
+                if cancelled.is_set() or time.monotonic() > deadline:
+                    return False
+                time.sleep(0.02)
+            with _Clipboard() as clipboard:
+                clipboard.set(text)
+                if cancelled.is_set() or not _paste_keys(user):
+                    return False
+                # The app reads the clipboard after the keys arrive; keep it until then.
+                time.sleep(0.4)
+                return True
+    except Exception:
+        return False

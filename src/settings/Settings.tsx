@@ -57,6 +57,7 @@ type SettingsData = {
   ai_enabled: boolean;
   writing_enabled: boolean;
   drawing_enabled: boolean;
+  click_enabled: boolean;
   research_enabled?: boolean;
   /** Mellow's five-colour coat. */
   coat: Coat;
@@ -162,7 +163,7 @@ const SETTINGS_PAGES: Array<{
   {
     id: "abilities",
     label: "Abilities",
-    description: "Screen guidance, web research and writing",
+    description: "Screen guidance, clicking, web research and writing",
   },
   {
     id: "sessions",
@@ -1266,6 +1267,31 @@ export default function Settings() {
                     <h4>Your engine and screen</h4>
                     <p>Your selected engine must support images. Each drawing request sends a screen image and makes one planning call, with at most one closer-look call if needed. Ordinary answers use no drawing calls.</p>
                     <p className="field-note">If Mellow cannot place a drawing reliably, it stops. Model placement accuracy varies; this feature does not click or operate apps.</p>
+                  </div>
+                </details>
+              </div>
+
+              <div className="settings-group">
+                <h3 className="feature-title">Using your computer</h3>
+                <label className="switch">
+                  <span className="switch__text">
+                    <b>Use my computer for me · Experimental</b>
+                    <small>Say &ldquo;click File and then Save as&rdquo; or &ldquo;close this tab&rdquo; and Mellow clicks, types and scrolls for you, one step at a time. It asks first before sending, deleting or paying.</small>
+                  </span>
+                  <input type="checkbox" role="switch" disabled={!form.ai_enabled}
+                    checked={form.click_enabled ?? false}
+                    onChange={(event) => saveSetting({ click_enabled: event.target.checked })} />
+                  <i className="switch__track" aria-hidden="true" />
+                </label>
+                <details className="feature-more">
+                  <summary>How it works</summary>
+                  <div className="feature-more__body">
+                    <p>Mellow looks at the window in front, does one thing, then looks again, for up to 25 steps. For a click the bone flies to the control and your mouse pointer jumps there and straight back. Each look sends a screen image to your selected engine.</p>
+                    <h4>Try asking</h4>
+                    <p>&ldquo;Click File and then Save as.&rdquo;</p>
+                    <p>&ldquo;Click the message box and write that I will be ten minutes late.&rdquo;</p>
+                    <p>&ldquo;Open a new tab and search for train times.&rdquo;</p>
+                    <p className="field-note">Mellow presses only Enter, Escape and a few shortcuts (save, new tab, close tab, select all, copy, paste, undo). It will not act on apps that run as administrator. Talk over Mellow to stop it at any step.</p>
                   </div>
                 </details>
               </div>

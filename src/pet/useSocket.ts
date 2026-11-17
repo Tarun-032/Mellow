@@ -9,7 +9,9 @@ const URL = "ws://127.0.0.1:8765/ws";
 export type PetState = "idle" | "listening" | "thinking" | "looking" | "talking";
 export type MicrophoneState = "warming" | "ready" | "off";
 
-type Monitor = { left: number; top: number; width: number; height: number };
+export type Monitor = { left: number; top: number; width: number; height: number };
+/** The drawn marks' bounding box, in physical desktop pixels. */
+export type DrawnArea = { monitor: Monitor; box: [number, number, number, number] };
 
 export type WritingStatus = {
   type: "writing";
@@ -50,13 +52,15 @@ type Incoming =
   | { type: "drawing_prepare"; monitor: { left: number; top: number } | null }
   | { type: "drawing_finish" }
   | { type: "drawing_keepalive"; presentation_id: string }
-  | { type: "point"; nx: number | null; ny?: number; label?: string; monitor?: Monitor; presentation_id?: string }
+  | { type: "point"; nx: number | null; ny?: number; label?: string; tag?: string; monitor?: Monitor; presentation_id?: string }
   | { type: "pomodoro"; action: "start" | "stop"; minutes?: number | null }
   | { type: "error"; message: string };
 
 /** Normalized bone target. */
 export type Point = {
   nx: number; ny: number; label: string; monitor?: Monitor;
+  /** The few words written beside the bone; empty shows the bone alone. */
+  tag: string;
   acknowledge: (outcome: GuideOutcome) => void;
 };
 
@@ -69,14 +73,15 @@ export function useSocket() {
   const drawing = useRef<{ revision: number; id: string; socket: WebSocket; finished: boolean;
     readyPending?: boolean; readyForwarded?: boolean; completePending?: boolean } | null>(null);
   const drawingRevision = useRef(0);
-  const [drawingPen, setDrawingPen] = useState(false);
+  // Where the pen is drawing, so Mellow's own bubble can stay out of its way.
+  const [drawnArea, setDrawnArea] = useState<DrawnArea | null>(null);
   const clearDrawing = useCallback((keepPen = false, reason = "cleared") => {
     const previous = drawing.current;
     drawing.current = null;
     if (previous && previous.socket.readyState === WebSocket.OPEN) {
       previous.socket.send(JSON.stringify({ type: "drawing_ack", presentation_id: previous.id, outcome: "failed", reason }));
     }
-    if (!keepPen) setDrawingPen(false);
+    if (!keepPen) setDrawnArea(null);
     drawingRevision.current = nextAnnotationRevision();
     void invoke("annotation_clear", { revision: drawingRevision.current, keepPen })
       .catch((error) => console.error("[mellow] could not clear drawings", error));
@@ -192,7 +197,7 @@ export function useSocket() {
         ? (["expired", "source_changed", "pet_hidden", "display_changed", "replaced", "cleared"].includes(payload.reason ?? "") ? payload.reason : "native_failure")
         : undefined;
       active.socket.send(JSON.stringify({ type: "drawing_ack", presentation_id: active.id, outcome: payload.outcome, reason }));
-      if (payload.outcome === "failed") { drawing.current = null; setDrawingPen(false); }
+      if (payload.outcome === "failed") { drawing.current = null; setDrawnArea(null); }
     });
     return () => { void stop.then((off) => off()).catch(() => {}); };
   }, [clearDrawing]);
@@ -291,7 +296,15 @@ export function useSocket() {
             drawing.current = active;
             drawingRevision.current = active.revision;
             if (!aiEnabledRef.current || !drawingAllowed.current) { clearDrawing(); break; }
-            setDrawingPen(true);
+            {
+              const xs = msg.scene.marks.flatMap((mark) => mark.points.map((p) => p[0]));
+              const ys = msg.scene.marks.flatMap((mark) => mark.points.map((p) => p[1]));
+              setDrawnArea({ monitor: msg.scene.monitor,
+                box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] });
+              // New ink starts a new beat: Mellow's bubble shows that beat's sentence,
+              // not the whole explanation piling up beside the picture.
+              if ((msg.scene.reveal_from ?? 0) < msg.scene.marks.length) setReply("");
+            }
             void invoke<boolean>("annotation_present", { revision: active.revision, scene: msg.scene }).then((accepted) => {
               if (!accepted && drawing.current === active) clearDrawing(false, "presentation_failed");
             }).catch((error) => {
@@ -304,12 +317,14 @@ export function useSocket() {
             const active = drawing.current;
             if (active) active.finished = true;
             if (drawingRevision.current) void invoke("annotation_finish", { revision: active?.revision ?? drawingRevision.current }).catch(() => clearDrawing());
-            setDrawingPen(false);
+            setDrawnArea(null);
             break;
           }
           case "drawing_keepalive": {
             const active = drawing.current;
             if (!active || active.finished || active.id !== msg.presentation_id || active.socket !== sock) break;
+            // A beat that only talks about the ink already there: its sentence replaces the last one.
+            setReply("");
             // Preserve completed strokes during further narration; an old
             // receipt cannot renew a replacement scene or reborrow its bone.
             void invoke<boolean>("annotation_renew", { revision: active.revision }).then((accepted) => {
@@ -341,6 +356,7 @@ export function useSocket() {
                 nx: msg.nx,
                 ny: msg.ny ?? 0,
                 label: msg.label ?? "",
+                tag: msg.tag ?? "",
                 monitor: msg.monitor,
                 acknowledge: (outcome) => {
                   if (acknowledged || activePoint.current !== target || ws.current !== sock || sock.readyState !== WebSocket.OPEN || !msg.presentation_id) return;
@@ -463,6 +479,6 @@ export function useSocket() {
     dismissResearch,
     retryResearch,
     setDrawingAllowed,
-    drawingPen,
+    drawnArea,
   };
 }

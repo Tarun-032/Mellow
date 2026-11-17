@@ -19,7 +19,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from mellowd import (
-    act, agents, capture, config, drawing, errors, guide, llm, locator, meetings, memory, perf, point, remind, research, sessions, stt, transport, tts, visual_explanation, writing,
+    act, agents, capture, click, config, do, drawing, errors, guide, llm, locator, meetings, memory, perf, point, remind, research, sessions, stt, transport, tts, visual_explanation, writing,
 )
 from mellowd.version import PROTOCOL, SERVICE, VERSION
 
@@ -1636,6 +1636,383 @@ async def _narrate(
     return "".join(said)
 
 
+_DO_LOST = "I lost track of the screen, so I stopped there."
+_YES = re.compile(
+    r"\W*(?:yes|yeah|yep|yup|sure|ok(?:ay)?|do it|go ahead|go on|press it|click it|send it|confirm|please do)\b", re.I)
+_NO = re.compile(r"\b(?:no|not|don'?t|wait|stop|cancel|never)\b", re.I)
+
+
+def _agreed(prompt: str) -> bool:
+    """A short spoken yes to a held step: "yes", "yes, send it", "okay go ahead"."""
+    return bool(_YES.match(prompt)) and not _NO.search(prompt) and len(prompt.split()) <= 8
+
+
+def _click_name(target, found: str) -> str:
+    """A short name to say; accessibility names can run on for a whole sentence."""
+    label = target.label if target.label.lower() not in ("", "target") else found
+    return re.split(r"[,.\n]", label.strip(), maxsplit=1)[0][:40].strip() or "that"
+
+
+def _asked(goal: str, label: str = "") -> bool:
+    """Did the request itself name this risky act? "...and then click send" needs no second yes.
+
+    A control is matched on its own word: asking to send does not cover a Delete button.
+    """
+    # "Write it but don't send it yet" names the word only to forbid it.
+    if re.search(rf"\b(?:don'?t|do\s+not|not|never|without)\b(?:\W+\w+){{0,3}}?\W+{click.RISKY.pattern}", goal, re.I):
+        return False
+    squash = lambda words: {re.sub(r"\s+", "", word.lower()) for word in words}
+    named, on_control = squash(click.RISKY.findall(goal)), squash(click.RISKY.findall(label))
+    if on_control:
+        return bool(named & on_control)
+    return bool(named) or bool(re.search(r"\b(?:close|enter|run|quit|exit)\b", goal, re.I))
+
+
+def _hold(session, state: dict, step, shot) -> None:
+    """Keep a risky step for 20 seconds, waiting for a spoken yes."""
+    state.update(step=step, shot=shot, until=time.monotonic() + 20)
+    session.do_pending = state
+
+
+async def _watch_change(session, before) -> bool:
+    """Did the window change after an action? Slow apps redraw late, so look three times."""
+    for wait in (click.SETTLE, 0.6, 1.0):
+        await asyncio.sleep(wait)
+        after, _, _ = await _unseen_shot(session, capture.POINT_EDGE)
+        if after is None or click.changed(before, after):
+            # Let an opening menu or page finish drawing before it is read.
+            await asyncio.sleep(0.3)
+            return True
+    return False
+
+
+# Each action returns (what happened, line that ends the task). A result that
+# starts with "!" did nothing, and the model is asked again.
+async def _do_click(session, state, step, shot, confirmed) -> tuple[str, str]:
+    """Bone to the control, then one real click."""
+    target, shot = await _still_there(session, shot, step.target)
+    if target is None:
+        return "!the control moved before it could be clicked", ""
+    # No words on the bone while Mellow works: the result is said above Mellow.
+    await _aim(session, target, tag="")
+    if not await session.presentation.wait():
+        await _hide_point(session)
+        return "", _POINTER_UNAVAILABLE
+    # The control really under the click point decides, not only the model's label.
+    # Window-level refusals first: asking an administrator window about its controls hangs.
+    reason = await asyncio.to_thread(click.blocked, target, shot.hwnd)
+    found, enabled = ("", True) if reason else await asyncio.to_thread(click.under, target)
+    if not reason and not enabled:
+        reason = click.OFF
+    if reason:
+        perf.mark("click_blocked")
+        return "", reason
+    name = _click_name(target, found)
+    # Clicking into a text field to type is harmless; pressing a button may not be.
+    risky = step.action == "click" and (
+        step.risky or click.risky(target.label) or (len(found) <= 40 and click.risky(found)))
+    if risky and not confirmed and not _asked(state["goal"], f"{target.label} {found if len(found) <= 40 else ''}"):
+        step.target = target
+        _hold(session, state, step, shot)
+        return "", f"That's {name}. Say yes to press it."
+    double = step.double and step.action == "click"
+    log.info("clicking %r (%s) at %s, double=%s, control there: %r",
+             target.label, target.source, click.centre(target), double, found[:60])
+    if not await asyncio.to_thread(click.press, target, shot.hwnd, double):
+        perf.mark("click_blocked")
+        return "", "Something got in the way, so I didn't click."
+    perf.mark("click_sent")
+    await asyncio.to_thread(sessions.record, "clicked", label=name, source=target.source, double=double)
+    await asyncio.sleep(0.15)
+    if (await asyncio.to_thread(capture.foreground))[0].lower() in {"mellow.exe", "mellowd.exe"}:
+        log.warning("click on %r was caught by Mellow's own window", name)
+        return "", "My own window caught that click, so it didn't reach the app. Try once more."
+    return f"{'double-clicked' if double else 'clicked'} {name}", ""
+
+
+async def _then_enter(session, state, step, shot, typed: str, risky: bool, confirmed) -> tuple[str, str]:
+    """After the text is in: press Enter if the step wants it, or hold it for a yes."""
+    if not step.enter:
+        return typed, ""
+    if risky and not confirmed and not _asked(state["goal"]):
+        # The text is in; Enter would send or run it, so that part waits for a yes.
+        state["log"].append(typed + "; Enter not pressed yet")
+        _hold(session, state, do.Step("key", text="enter", risky=True, finish=step.finish, say=step.say), shot)
+        return "", "I've typed it. Say yes and I'll press Enter."
+    if not await asyncio.to_thread(click.keys, "enter", shot.hwnd):
+        return typed + ", but Enter could not be pressed", ""
+    await asyncio.to_thread(sessions.record, "pressed", keys="enter")
+    return typed + " and pressed Enter", ""
+
+
+async def _do_type(session, state, step, shot, confirmed, token) -> tuple[str, str]:
+    """Click the field if one was chosen, then the same verified paste writing uses."""
+    if step.target is not None:
+        result, stop = await _do_click(session, state, step, shot, confirmed)
+        if stop or result.startswith("!"):
+            return result, stop
+        await asyncio.sleep(0.2)
+    field = await asyncio.to_thread(writing.desktop.resolve, 1.5)
+    if step.target is not None and not field.error and not field.terminal and field.text.strip():
+        # The click may have landed mid-sentence: add after the text already there.
+        if await asyncio.to_thread(click.keys, "ctrl+end", field.hwnd or shot.hwnd):
+            await asyncio.sleep(0.15)
+            field = await asyncio.to_thread(writing.desktop.resolve, 1.5)
+    if (field.error.startswith(writing.desktop.NOT_TEXT) and step.target is not None
+            and step.text.strip() and await asyncio.to_thread(click.in_front, shot.hwnd)):
+        # Some apps (WhatsApp) publish their message box as a bare pane, so there is
+        # no field to verify against. Mellow has just clicked the box the model
+        # chose, so paste there and let the next look confirm the text arrived.
+        if not await asyncio.to_thread(writing.desktop.paste, step.text, token):
+            return "!the text could not be pasted", ""
+        await asyncio.to_thread(sessions.record, "writing_result", status="pasted", text=step.text, app=field.app)
+        typed = f"pasted the text where {_click_name(step.target, '')} was clicked (it could not be read back)"
+        return await _then_enter(session, state, step, shot, typed, step.risky, confirmed)
+    if field.error:
+        return f"!no text field took the caret ({field.error})", ""
+    text = writing.desktop.clean_text(step.text, field.terminal)
+    if not text.strip():
+        return "!there was no text to type", ""
+    outcome = await asyncio.to_thread(writing.desktop.insert, field, text, token, None)
+    await asyncio.to_thread(sessions.record, "writing_result", status=outcome.status, text=text, app=field.app)
+    if outcome.status not in ("inserted", "sent"):
+        return f"!typing failed: {outcome.message or outcome.status}", ""
+    typed = f"typed the text into {field.label or field.app or 'the field'}"
+    return await _then_enter(session, state, step, shot._replace(hwnd=field.hwnd or shot.hwnd), typed,
+                             step.risky or field.terminal, confirmed)
+
+
+async def _do_key(session, state, step, shot, confirmed) -> tuple[str, str]:
+    """One shortcut from the short allowed list, sent to the app in front."""
+    combo = re.sub(r"\s+", "", step.text.lower()).replace("control", "ctrl").replace("return", "enter")
+    combo = "escape" if combo == "esc" else combo
+    if combo not in click.KEYS:
+        return f"!{step.text!r} is not a key Mellow can press", ""
+    risky = step.risky or (combo == "enter" and (await asyncio.to_thread(writing.desktop.snapshot)).terminal)
+    if risky and not confirmed and not _asked(state["goal"]):
+        _hold(session, state, step, shot)
+        return "", f"Say yes and I'll press {combo.replace('ctrl+', 'Control ').capitalize()}."
+    await _hide_point(session)
+    if not await asyncio.to_thread(click.keys, combo, shot.hwnd):
+        return "", "Something got in the way, so I didn't press it."
+    await asyncio.to_thread(sessions.record, "pressed", keys=combo)
+    return f"pressed {combo}", ""
+
+
+async def _do_scroll(session, step, shot) -> tuple[str, str]:
+    target = step.target
+    if target is None:
+        if not shot.window:
+            return "!the window could not be measured for scrolling", ""
+        target = point.Target(0.5, 0.5, "window", "window", 1.0, bounds=tuple(shot.window))
+    reason = await asyncio.to_thread(click.blocked, target, shot.hwnd)
+    if reason:
+        return "", reason
+    up = step.text.strip().lower().startswith("up")
+    if not await asyncio.to_thread(click.press, target, shot.hwnd, False, 5 if up else -5):
+        return "", "Something got in the way, so I didn't scroll."
+    return f"scrolled {'up' if up else 'down'}", ""
+
+
+async def _do_open(step) -> tuple[str, str]:
+    """Start an app, folder or site by name, through the everyday-actions catalog."""
+    ask = f"open {step.text.strip()}"
+    things = await asyncio.to_thread(act.catalog, ask)
+    pick = act.direct(ask, things) if things else None
+    if pick is None and things and things[0].score >= act.THRESHOLD:
+        pick = (things[0], "")
+    if pick is None:
+        return f"!nothing on this computer is called {step.text.strip()!r}", ""
+    said = await asyncio.to_thread(act.run, *pick)
+    await asyncio.to_thread(sessions.record, "acted", what=pick[0].kind, name=pick[0].label, detail=pick[1])
+    # A new window needs a moment before it can be read.
+    await asyncio.sleep(1.5)
+    return said.strip().rstrip("."), ""
+
+
+async def _do_steps(session, cfg, state, speak, partial, token) -> str:
+    """Look, do one thing, look again, until the request is done or something stops it."""
+    done = state["log"]
+    # A step the user just said yes to resumes here.
+    held, shot = state.pop("step", None), state.pop("shot", None)
+    confirmed = held is not None
+    # Actions still to perform from the latest look.
+    queue = [held] if held else []
+    misses = 0
+    while True:
+        if not queue:
+            if len(done) >= do.MAX_STEPS:
+                return await _deliver(
+                    session, "That took more steps than I allow myself, so I stopped there.", speak, partial)
+            await send(session.ws, type="state", state="looking")
+            looked = await _prepare_pointing(session, state["goal"])
+            if looked is None:
+                return await _deliver(session, _DO_LOST, speak, partial)
+            shot, app, title, cands = looked
+            # After the screen read, never beside it: two accessibility reads of
+            # one window at the same time hang.
+            focus = await asyncio.to_thread(writing.desktop.snapshot)
+            # Each look is kept in the session, so a wrong step can be traced afterwards.
+            saved = await asyncio.to_thread(capture.media_bytes, shot.data)
+            await asyncio.to_thread(sessions.record, "screen_captured", app=app, title=title, file=saved or "")
+            try:
+                queue = await do.plan(
+                    state["goal"], done, shot, cands, cfg, app, title,
+                    "" if focus.error else (focus.label or focus.app or "a text field"), state["prior"])
+            except Exception as exc:
+                # An unusable reply or a slow engine gets one more try.
+                log.warning("do: %s", exc)
+                misses += 1
+                if misses < 2:
+                    continue
+                if not isinstance(exc, ValueError):
+                    raise
+                return await _deliver(session, _DO_LOST, speak, partial)
+        step = queue.pop(0)
+        if step.action in ("done", "ask"):
+            # A question back to the user: their next words are the answer.
+            state["asked"] = step.action == "ask"
+            await _hide_point(session)
+            fallback = "That's done." if step.action == "done" else "I couldn't work out how to do that here."
+            return await _deliver(session, step.say or fallback, speak, partial)
+        if step.action == "click" and step.target is None or (
+                step.action in ("type", "scroll") and step.target is None and step.why not in ("none", "say")):
+            result, stop = f"!the control chosen could not be located ({step.why})", ""
+        elif step.action == "click":
+            result, stop = await _do_click(session, state, step, shot, confirmed)
+        elif step.action == "type":
+            result, stop = await _do_type(session, state, step, shot, confirmed, token)
+        elif step.action == "key":
+            result, stop = await _do_key(session, state, step, shot, confirmed)
+        elif step.action == "scroll":
+            result, stop = await _do_scroll(session, step, shot)
+        else:
+            result, stop = await _do_open(step)
+        if stop:
+            return await _deliver(session, stop, speak, partial)
+        if result.startswith("!"):
+            misses += 1
+            if misses >= 3:
+                await _hide_point(session)
+                return await _deliver(
+                    session, "I couldn't find a way to do that on the window in front, so I stopped.", speak, partial)
+            done.append(f"{step.action}: {result[1:]}; nothing was done")
+            await asyncio.to_thread(sessions.record, "did", what=done[-1])
+            # The rest of this look's actions were planned for a screen that is now in doubt.
+            queue, confirmed = [], False
+            continue
+        confirmed = False
+        if queue:
+            # More actions from the same look follow: a short pause, no fresh look.
+            # Each one re-checks its own control on a fresh frame before acting.
+            done.append(result)
+            await asyncio.to_thread(sessions.record, "did", what=done[-1])
+            await asyncio.sleep(0.25)
+            continue
+        changed = await _watch_change(session, shot)
+        done.append(f"{result}; the screen {'changed' if changed else 'did not visibly change'}")
+        log.info("do step %d: %s", len(done), done[-1])
+        await asyncio.to_thread(sessions.record, "did", what=done[-1])
+        if step.finish:
+            if step.action == "click" and not changed:
+                # Never a second click: a slow app would get it twice.
+                line = f"I {result}, but nothing seemed to change."
+            else:
+                line = step.say or f"{result[:1].upper()}{result[1:]}."
+            return await _deliver(session, line, speak, partial)
+
+
+async def _for_the_screen(session, prompt: str) -> bool:
+    """Requests no other path can serve but the screen can.
+
+    "Open the new tab" when nothing installed goes by that name, and a request
+    to write something when no text field has the caret.
+    """
+    if capture.maybe_do(prompt):
+        things = await asyncio.to_thread(act.catalog, prompt)
+        return not things or (things[0].score < act.THRESHOLD and not act.direct(prompt, things))
+    if writing.explicit_composition(prompt):
+        return bool((await writing.where(session.writer)).error)
+    return False
+
+
+# How long the last task stays in mind for "carry on", and how long a question waits for its answer.
+DO_MEMORY, DO_ANSWER = 600.0, 90.0
+_RESUME = re.compile(
+    r"\W*(?:(?:ok(?:ay)?|yes|yeah|please|now|and|so|can\s+you|could\s+you|just)\W+)*"
+    r"(?:continue|resume|carry\s+on|keep\s+going|go\s+on|finish\s+(?:it|that|this|the\s+rest)|do\s+the\s+rest|next)\b", re.I)
+_DROP = re.compile(r"\W*(?:never\s*mind|forget\s+it|stop|cancel|leave\s+it|no(?:\s+thanks)?)\b", re.I)
+
+
+def _recent_task(session) -> dict | None:
+    last = getattr(session, "do_last", None)
+    return last if last and time.monotonic() - last["at"] < DO_MEMORY else None
+
+
+def _follows_task(session, prompt: str) -> bool:
+    """Is this the answer to Mellow's question, or an order to carry on the last task?"""
+    last = _recent_task(session)
+    if last is None or _DROP.match(prompt):
+        return False
+    return bool(_RESUME.match(prompt)) or (last["asked"] and time.monotonic() - last["at"] < DO_ANSWER)
+
+
+async def _do(session, prompt: str, held: dict | None = None) -> None:
+    """Use the computer for one request, or carry on after a spoken yes."""
+    await _hide_point(session)
+    await _clear_drawing(session)
+    cfg = config.load()
+    speak = cfg["tts"]["speak"]
+    if speak:
+        session.speaker.begin()
+    said = await asyncio.to_thread(sessions.record, "user_said", text=prompt)
+    if held is None:
+        # What Mellow knows about them (About you, memory) fills forms without guessing.
+        known = await asyncio.to_thread(memory.turn_context, cfg, prompt, said)
+        talk = agents.history_prose(agents.select_history(
+            session.history + [{"role": "user", "content": prompt}],
+            str(cfg["llm"].get("agent_speed") or "fast")))
+        # The task just before this one, so "carry on" or an answer picks it up.
+        last = _recent_task(session)
+        earlier = "" if last is None else (
+            "Earlier requests, oldest first:\n" + "\n".join(f"- {goal}" for goal in last["goals"])
+            + "\nSteps already done for them:\n" + ("\n".join(f"- {line}" for line in last["log"]) or "- none")
+            + f"\nThat ended with: {last['end']}")
+        prior = "\n\n".join(filter(None, [
+            f"What you know about the user:\n{known}" if known else "", talk, earlier]))
+        held = {"goal": prompt, "log": [], "prior": prior,
+                "goals": (last["goals"] if last else []) + [prompt], "before": last["log"] if last else []}
+    state = held
+    session.history.append({"role": "user", "content": prompt})
+    partial = {"text": ""}
+    # Stops a paste that is still running on its thread when the turn is cancelled.
+    token = threading.Event()
+
+    def remember(end: str) -> None:
+        session.do_last = {"goals": state["goals"][-4:], "log": (state["before"] + state["log"])[-40:],
+                           "end": end, "asked": state.get("asked", False), "at": time.monotonic()}
+
+    try:
+        reply = await _do_steps(session, cfg, state, speak, partial, token)
+    except asyncio.CancelledError:
+        token.set()
+        remember("it was interrupted before it finished")
+        if partial["text"].strip():
+            await asyncio.to_thread(sessions.record, "assistant_said", **_said(cfg, partial["text"], True))
+        with suppress(Exception, asyncio.CancelledError):
+            await asyncio.shield(_hide_point(session))
+        raise
+    remember(f'Mellow saying "{reply.strip()}"')
+    await asyncio.to_thread(sessions.record, "assistant_said", **_said(cfg, reply, False))
+    session.history.append({"role": "assistant", "content": reply})
+    del session.history[: max(0, len(session.history) - HISTORY_TURNS * 2)]
+    if speak:
+        await session.speaker.finish()
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError
+    await send(session.ws, type="state", state="idle")
+
+
 async def _stop_guide(session, *, preserve=False):
     pending = getattr(session, "guide_pending", None)
     current = asyncio.current_task()
@@ -2075,9 +2452,9 @@ async def _begin_drawing_beat(session, shot, marks, sentence, *, reveal_from=0, 
     """Verify and show ink; return "ready" or why it failed. The first beat
     runs this during synthesis, so drawing starts before speech."""
     try:
+        # The pen's caption is the beat's own short label. With none, the pen shows no
+        # words: the sentence is spoken and shown above Mellow, never cut off beside the pen.
         caption = next((m["text"] for m in marks[reveal_from:] if m["kind"] == "label"), "")
-        if not caption:
-            caption = sentence.split(".", 1)[0][:60]
         ticket = await _draw(session, shot, marks, reveal_from, caption, observed_regions=observed_regions)
         if not await ticket.wait():
             reason = getattr(session, "drawing_failure_reason", None)
@@ -2510,8 +2887,22 @@ async def _hide_point(session: Session) -> None:
         await send(session.ws, type="point", nx=None)
 
 
-async def _aim(session: Session, target: point.Target) -> guide.Presentation:
-    """Put the bone on a row of the list."""
+def _bone_tag(target: point.Target) -> str:
+    """The few words written on the bone. The sentence itself goes above Mellow."""
+    if target.tag:
+        return target.tag  # the model's own words for this step
+    label = " ".join(target.label.split())
+    if target.source.endswith("ocr") and 0 < len(label) <= locator.MAX_TAG:
+        return label  # text read off the screen names itself
+    if target.kind == "text box":
+        return "Type here"
+    if target.expands or target.kind == "dropdown":
+        return "Open this"
+    return "Click here" if target.kind else "This one"
+
+
+async def _aim(session: Session, target: point.Target, tag: str | None = None) -> guide.Presentation:
+    """Put the bone on a row of the list. `tag=""` shows the bone with no words."""
     log.info("pointing at %r via %s", target.label, target.source)
     _retire_point(session)
     # Register before send: an event can arrive before send_text returns.
@@ -2524,6 +2915,7 @@ async def _aim(session: Session, target: point.Target) -> guide.Presentation:
         nx=target.nx,
         ny=target.ny,
         label=target.label,
+        tag=_bone_tag(target) if tag is None else tag,
         monitor=target.monitor,
         presentation_id=presentation.id,
     )
@@ -2819,7 +3211,7 @@ async def _aim_early(session, shot, target, local_fallback):
     Returns (aimed, fresh) once the bone is up, or None for the normal path."""
     aimed = target
     if local_fallback is not None and _same_control(local_fallback, target):
-        aimed = local_fallback
+        aimed = replace(local_fallback, tag=target.tag)
         perf.mark("pointer_local_precision")
     fresh, _, _ = await _unseen_shot(session, capture.POINT_EDGE)
     if fresh is None or locator.changed_at(shot, fresh, aimed):
@@ -2916,8 +3308,8 @@ async def answer(session: Session, prompt: str, prepared=None) -> None:
         and not wants_pointer
         and capture.wants_action(prompt)
     )
-    drawing_route = visual_explanation.request_kind(prompt, automatic=cfg.get("drawing_enabled", False) and sighted,
-                                                   history=session.history[:-1])
+    drawing_route = visual_explanation.request_kind(
+        prompt, automatic=cfg.get("drawing_enabled", False) and sighted, history=session.history[:-1])
     draw_requested = drawing_route in ("explicit", "automatic")
     perf.mark("drawing_route_" + drawing_route)
     # Kept in history so later turns repeat the marker, not just the words.
@@ -3047,7 +3439,7 @@ async def answer(session: Session, prompt: str, prepared=None) -> None:
                     elif local_fallback is not None and aimed is not None:
                         # A confident UIA rectangle is more precise, if it is the same control.
                         if _same_control(local_fallback, aimed):
-                            aimed = local_fallback
+                            aimed = replace(local_fallback, tag=aimed.tag)
                             perf.mark("pointer_local_precision")
                     elif aimed is None and local_fallback is not None:
                         aimed = local_fallback
@@ -3215,6 +3607,17 @@ async def run_turn(session: Session, prompt: str) -> None:
         if pending:
             await _stop_guide(session)
         cfg = config.load()
+        held, session.do_pending = getattr(session, "do_pending", None), None
+        if held and time.monotonic() < held["until"] and _agreed(prompt):
+            await _do(session, prompt, held)
+            return
+        # "Use my computer": an order to click, type, close or chain steps runs the loop.
+        if (prompt and cfg.get("click_enabled") and cfg.get("ai_enabled")
+                and cfg["llm"]["mode"] in ("cloud", "agent") and llm.vision_ok(cfg["llm"])
+                and (capture.wants_do(prompt) or _follows_task(session, prompt)
+                     or await _for_the_screen(session, prompt))):
+            await _do(session, prompt)
+            return
         if prompt and (cfg.get("ai_enabled") and cfg["llm"]["mode"] in ("cloud", "agent")
                 and llm.vision_ok(cfg["llm"]) and capture.wants_pointing(prompt)
                 and not visual_explanation.requested(prompt, automatic=cfg.get("drawing_enabled", False), history=session.history)):
