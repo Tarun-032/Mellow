@@ -1053,6 +1053,9 @@ def _plan_json(raw):
     raw = raw.strip()
     if raw.startswith("```json\n") and raw.endswith("\n```"):
         raw = raw[8:-4]
+    elif not raw.startswith("{") and '{"status"' in raw:
+        # A schema-free reply may open with stray prose; the object is still fully checked.
+        raw = raw[raw.index('{"status"'):raw.rfind("}") + 1]
     def unique(pairs):
         out = {}
         for k, v in pairs:
@@ -1105,7 +1108,7 @@ class PlanStream:
                                 self.status = value
                             self.awaiting = None
                 continue
-            if ch == '"':
+            if ch == '"' and self.depth:   # quotes in stray text before the object are not strings
                 self.in_string, self.string_start = True, i
             elif ch == ":" and self.depth == 1:
                 self.awaiting = self.key
@@ -1502,7 +1505,12 @@ def planner_system(cfg, precise=False):
 
 
 # The ordinary drawing worker is prepared at hotkey press, like the locator's.
-agents.register_profile("drawing", "{persona}\n\n" + SYSTEM, SCHEMA)
+# No CLI schema: Claude's flag adds a second model turn (~1.1 s); the contract
+# rides in the prompt and _plan_json validates the reply either way.
+agents.register_profile("drawing", "{persona}\n\n" + SYSTEM, None)
+# Without the schema tool Claude sometimes opens with prose or a fake tool call.
+JSON_ONLY = ("\n\nReply with the JSON object only. Your first character is { and your "
+             "last is }. No prose before or after it, no tool calls.")
 
 
 def crop(shot, region, edge=capture.MAX_EDGE):
@@ -1629,7 +1637,9 @@ async def _generate(prompt, shot, cfg, candidates, *, page_bounds=None, history=
         with perf.purpose("drawing_refinement" if attempt else "drawing"):
             async with asyncio.timeout(TIMEOUT):
                 if cfg["llm"]["mode"] == "agent":
-                    raw=await agents.complete_text(user,cfg,system,shot.data,schema=contract,
+                    free = cfg["llm"]["provider"] == "claude"
+                    raw=await agents.complete_text(user + (JSON_ONLY if free else ""),cfg,system,shot.data,
+                                                  schema=None if free else contract,
                                                   purpose="drawing",max_chars=MAX_OUTPUT,timeout_seconds=TIMEOUT,
                                                   on_text=on_text)
                 else:

@@ -239,7 +239,13 @@ AGENT_WRITING_SCHEMA = {
     "additionalProperties": False,
 }
 
-agents.register_profile("writing_draft", AGENT_WRITER, AGENT_WRITING_SCHEMA)
+# No CLI schema for Claude: its flag makes the model write the reply twice
+# (measured 1.54 s -> 1.00 s). Codex still gets the schema per turn.
+agents.register_profile("writing_draft", AGENT_WRITER, None)
+CLAUDE_SHAPE = ('\n\nReply with only this JSON object, nothing before or after it: '
+                '{"intent": "conversation" | "dictation" | "composition" | "revision", '
+                '"needs_context": true | false, "explain": true | false, '
+                '"text": string, "say": string, "answer": string}')
 agents.register_profile("writing_router", ROUTER, ROUTE_SCHEMA)
 
 
@@ -384,6 +390,9 @@ def parse_object(raw: str, keys: set[str]) -> dict:
     raw = raw.strip()
     if raw.startswith("```json\n") and raw.endswith("```"):
         raw = raw[8:-3].strip()
+    elif not raw.startswith("{") and "{" in raw:
+        # A schema-free reply may open with stray prose; the keys are still checked.
+        raw = raw[raw.index("{"):raw.rfind("}") + 1]
     value = json.loads(raw)
     if not isinstance(value, dict) or set(value) != keys:
         raise ValueError("Unexpected writing response")
@@ -453,14 +462,17 @@ async def model(prompt: dict, cfg: dict, system: str, image=None, temperature: f
     with perf.purpose(name), perf.span(name):
         kwargs = {"image": image, "temperature": temperature}
         if backend is agents:
+            claude_writer = system == AGENT_WRITER and cfg["llm"]["provider"] == "claude"
             kwargs.update(
-                schema=(ROUTE_SCHEMA if name == "writing_router" else
+                schema=(None if claude_writer else
+                        ROUTE_SCHEMA if name == "writing_router" else
                         AGENT_WRITING_SCHEMA if system == AGENT_WRITER else DRAFT_SCHEMA),
                 purpose=name,
             )
-        return await backend.complete_text(
-            json.dumps(prompt, ensure_ascii=False), cfg, system, **kwargs
-        )
+        text = json.dumps(prompt, ensure_ascii=False)
+        if backend is agents and claude_writer:
+            text += CLAUDE_SHAPE   # no schema tool, so the types are spelled out
+        return await backend.complete_text(text, cfg, system, **kwargs)
 
 
 # Classifying wants the same answer every time; writing for a person does not.
