@@ -508,7 +508,8 @@ export default function Settings() {
             setOpenSession(null);
             loadHistory();
           }
-          loadAgents(true);
+          // The probe just succeeded, so the cached list is current; refresh=true would restart every agent.
+          loadAgents();
           ok(
             `${
               saved.engine_changed
@@ -794,7 +795,7 @@ export default function Settings() {
                   entries={[
                     ["local", "On device", "Ollama on this machine"],
                     ["cloud", "Cloud", "Fastest answers · use an API key"],
-                    ["agent", "Agent", "Use Claude Code or Codex"],
+                    ["agent", "Agent", "Use Claude Code, Codex, Cursor, OpenCode or Antigravity"],
                     ["pet", "Just the pet", "No model or microphone"],
                   ]}
                   onChange={(mode) => chooseMode("llm", mode as Mode | "pet")}
@@ -816,12 +817,12 @@ export default function Settings() {
                     onProvider={(provider) => chooseProvider("llm", provider)}
                   />
                 ) : form.llm.mode === "agent" ? (
-                  agentsLoading ? (
+                  agentsLoading && !agents.length ? (
                     <div className="agent-discovery" role="status">
                       <span className="update-spinner" aria-hidden="true" />
                       <span>Checking available agents and models…</span>
                     </div>
-                  ) : agentsError ? (
+                  ) : agentsError && !agents.length ? (
                     <div className="agent-discovery">
                       <p className="field-note" role="status">Couldn’t check available agents. Try again.</p>
                       <button className="button button--secondary" type="button" onClick={() => loadAgents(true)}>Retry</button>

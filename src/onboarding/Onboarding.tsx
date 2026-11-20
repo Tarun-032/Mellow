@@ -768,7 +768,7 @@ export default function Onboarding() {
                 [
                   ["agent", "An agent", agentSelected?.installed
                     ? `${agentSelected.label}, signed in with your plan. No API key.`
-                    : "Claude Code or Codex, on your plan. No API key."],
+                    : "Claude Code, Codex, Cursor, OpenCode or Antigravity, on your plan. No API key."],
                   ["local", "A local model", "Ollama on this machine. Private and offline."],
                   ["key", "An API key", "Any OpenAI compatible provider. Fastest answers."],
                 ] as const

@@ -211,9 +211,9 @@ async def plan(goal: str, done: list[str], shot, candidates: list, cfg: dict,
     section = cfg["llm"]
     with perf.purpose("do"), perf.span("do_plan"):
         if section["mode"] == "agent":
-            # Claude's schema flag withholds the reply and adds a turn; the same
-            # object is validated here either way.
-            free = section["provider"] == "claude"
+            # Only Codex enforces the schema itself (Claude's flag withholds the
+            # reply and adds a turn); the same object is validated here either way.
+            free = not agents.native_schema(section["provider"])
             if free:
                 # No schema to satisfy, so the reply can be short: writing it is
                 # about half of each look's wait.

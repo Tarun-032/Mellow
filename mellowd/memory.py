@@ -49,8 +49,10 @@ BATCH_CHARS = 8_000
 # Calibration knobs. Codex measured 9,895 input tokens for a 4,638-byte cold
 # prompt (latency.jsonl, 2026-09), so ~8.7k of fixed overhead per isolated call.
 # Claude's cold overhead is not measured yet; 3k is a conservative placeholder.
-OVERHEAD = {"api": 0, "claude": 3_000, "codex": 9_000}
-OUTPUT_RESERVE = {"api": 1_500, "claude": 2_000, "codex": 2_000}
+# ACP engines, measured 2026-11-18 on a fresh session: agy's slim agent ~1.6k,
+# OpenCode with skills off ~9k. Cursor reports no usage; 9k is a placeholder.
+OVERHEAD = {"api": 0, "claude": 3_000, "codex": 9_000, "agy": 2_000, "opencode": 9_000, "cursor": 9_000}
+OUTPUT_RESERVE = {"api": 1_500, "claude": 2_000, "codex": 2_000, "agy": 2_000, "opencode": 2_000, "cursor": 2_000}
 IDLE_SECONDS = 120
 TICK_SECONDS = 300
 MAX_ATTEMPTS = 3

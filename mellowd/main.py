@@ -350,8 +350,10 @@ async def test_config(body: dict):
     try:
         cfg = _candidate(body)
         # Probe agent setup.
-        probe = agents.test if cfg["llm"]["mode"] == "agent" else llm.test
-        answer = await asyncio.wait_for(probe(cfg), 30.0)
+        agent = cfg["llm"]["mode"] == "agent"
+        probe = agents.test if agent else llm.test
+        # A cold Cursor process needs 40-50 s before it answers; Connect allows 75 s too.
+        answer = await asyncio.wait_for(probe(cfg), 75.0 if agent else 30.0)
     except (TypeError, ValueError, json.JSONDecodeError) as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except asyncio.TimeoutError as e:

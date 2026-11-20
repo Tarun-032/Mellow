@@ -74,6 +74,62 @@ AGENT_PRESETS = {
         "models_cmd": ("debug", "models"),
         "models": {},
     },
+    # The ACP engines (Agent Client Protocol over stdio). Their models come from
+    # the agent itself; settings measured 2026-11-18, see docs/status.md.
+    "cursor": {
+        "label": "Cursor",
+        "binaries": ("cursor-agent",),
+        "install": "irm 'https://cursor.com/install?win32=true' | iex",
+        "vision": True,
+        "models_cmd": (),
+        "models": {},
+        "protocol": "acp",
+        "login": ("login",),
+        "note": "Works, but its speed varies: a few seconds when busy, up to 20 s after a pause, "
+                "and about a minute for the first request after Mellow starts.",
+        # "ask" is Cursor's read-only mode; the picker flag lists the non-Fast
+        # variants (Fast "consumes more usage").
+        "acp": {"auth": "cursor_login", "mode": "ask", "client_meta": {"parameterizedModelPicker": True}},
+    },
+    "opencode": {
+        "label": "OpenCode",
+        "binaries": ("opencode",),
+        "install": "npm install -g opencode-ai",
+        "vision": True,
+        "models_cmd": (),
+        "models": {},
+        "protocol": "acp",
+        "login": ("auth", "login"),
+        # Skills off cut its hidden context from ~24k to ~9k tokens per session.
+        # Turning tools off by config hangs its prompts, so they are denied instead.
+        "acp": {
+            "system": "audience",
+            "env": {
+                "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
+                "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+                "OPENCODE_DISABLE_AUTOUPDATE": "1",
+                "OPENCODE_CONFIG_CONTENT": (
+                    '{"snapshot":false,"default_agent":"mellow","agent":{"mellow":{"mode":"primary",'
+                    '"prompt":"You are a desktop assistant. Follow the instructions in the conversation.",'
+                    '"permission":{"edit":"deny","bash":"deny","webfetch":"deny"}}}}'
+                ),
+            },
+        },
+    },
+    # Not "antigravity": that id was retired once and is still migrated to Claude.
+    "agy": {
+        "label": "Antigravity",
+        "binaries": ("agy",),
+        "install": "Install Antigravity from antigravity.google/download",
+        "vision": True,
+        "models_cmd": (),
+        "models": {},
+        "protocol": "acp",
+        "login": (),
+        "note": "Google's FAQ says using agy inside other apps isn't supported on consumer plans.",
+        # A slim agent (no tools, no default skills) cut ~19k hidden tokens to ~1.6k.
+        "acp": {"args": ("--agent", "mellow"), "agent_file": True, "system": "meta", "ready_timeout": 90},
+    },
 }
 
 # Parakeet is the default

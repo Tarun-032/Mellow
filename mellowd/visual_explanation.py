@@ -1637,7 +1637,7 @@ async def _generate(prompt, shot, cfg, candidates, *, page_bounds=None, history=
         with perf.purpose("drawing_refinement" if attempt else "drawing"):
             async with asyncio.timeout(TIMEOUT):
                 if cfg["llm"]["mode"] == "agent":
-                    free = cfg["llm"]["provider"] == "claude"
+                    free = not agents.native_schema(cfg["llm"]["provider"])
                     raw=await agents.complete_text(user + (JSON_ONLY if free else ""),cfg,system,shot.data,
                                                   schema=None if free else contract,
                                                   purpose="drawing",max_chars=MAX_OUTPUT,timeout_seconds=TIMEOUT,

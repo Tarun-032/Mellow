@@ -208,6 +208,148 @@ class AgentRequest:
         return self.cold
 
 
+def native_schema(agent_id: str) -> bool:
+    """Only Codex enforces a JSON schema itself; the rest get it in the prompt."""
+    return agent_id == "codex"
+
+
+def is_acp(agent_id: str) -> bool:
+    return config.AGENT_PRESETS.get(agent_id, {}).get("protocol") == "acp"
+
+
+ACP_READY_TIMEOUT = 20.0
+# Cursor reports no token usage, so the token budget alone can't retire its sessions.
+ACP_MAX_TURNS = 12
+_ACP_LEAK = re.compile(r"\s*Error: (RetriableError|ConnectError)\b")
+# The agy workspace agent: no tools and none of its ~17k characters of default
+# skills and components. The session's own system prompt is appended to this.
+AGY_AGENT = """---
+name: mellow
+description: Mellow desktop assistant. Answers from the screenshot only.
+tools: []
+subagent: false
+excludeDefaultComponents: true
+inheritCustomizations: false
+inheritMcp: false
+---
+You are a desktop assistant. You have no tools; never call or describe tool calls.
+"""
+
+
+def _acp_spec(agent_id: str) -> dict:
+    return config.AGENT_PRESETS[agent_id].get("acp") or {}
+
+
+def _acp_dir(agent_id: str) -> Path:
+    """One empty folder per engine, so no repo rules or AGENTS.md are read."""
+    folder = WORKSPACE / f"acp-{agent_id}"
+    folder.mkdir(parents=True, exist_ok=True)
+    if _acp_spec(agent_id).get("agent_file"):
+        agent = folder / ".agents" / "agents" / "mellow.md"
+        agent.parent.mkdir(parents=True, exist_ok=True)
+        if not agent.exists() or agent.read_text(encoding="utf-8") != AGY_AGENT:
+            agent.write_text(AGY_AGENT, encoding="utf-8")
+    return folder
+
+
+def _acp_launch(agent_id: str) -> tuple[list[str], Path, dict]:
+    prefix = find(agent_id)
+    if prefix is None:
+        raise WarmUnavailable(f"{config.AGENT_PRESETS[agent_id]['label']} is not installed")
+    spec = _acp_spec(agent_id)
+    return [*prefix, "acp", *spec.get("args", ())], _acp_dir(agent_id), {**os.environ, **spec.get("env", {})}
+
+
+def _acp_init(agent_id: str) -> dict:
+    caps: dict = {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}
+    meta = _acp_spec(agent_id).get("client_meta")
+    if meta:
+        caps["_meta"] = meta
+    return {"protocolVersion": 1, "clientCapabilities": caps,
+            "clientInfo": {"name": "mellow", "title": "Mellow", "version": "1"}}
+
+
+def _kill_tree(pid: int) -> None:
+    """npm .cmd shims leave node behind when only the wrapper is killed."""
+    import psutil
+
+    with contextlib.suppress(psutil.Error):
+        parent = psutil.Process(pid)
+        for child in parent.children(recursive=True):
+            with contextlib.suppress(psutil.Error):
+                child.kill()
+        parent.kill()
+
+
+# agent_id -> (when, {"ok", "detail", "models"}); a probe starts a process.
+_ACP_PROBES: dict[str, tuple[float, dict]] = {}
+ACP_PROBE_TTL = 600.0
+
+
+def _acp_probe(agent_id: str, refresh: bool = False) -> dict:
+    """Start the agent, open one session and close it: sign-in and models, no model call."""
+    cached = _ACP_PROBES.get(agent_id)
+    # A failure is kept only briefly: after signing in elsewhere, Connect must look again.
+    if cached and not refresh and time.monotonic() - cached[0] < (ACP_PROBE_TTL if cached[1]["ok"] else 15.0):
+        return cached[1]
+    import queue
+    import threading
+
+    result = {"ok": False, "detail": "no reply", "models": {}}
+    try:
+        argv, cwd, env = _acp_launch(agent_id)
+    except WarmUnavailable as exc:
+        return {**result, "detail": str(exc)}
+    spec = _acp_spec(agent_id)
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+    lines: queue.Queue = queue.Queue()
+    threading.Thread(target=lambda: [lines.put(raw) for raw in proc.stdout], daemon=True).start()
+    deadline = time.monotonic() + max(MODELS_TIMEOUT, spec.get("ready_timeout", 0))
+
+    def call(ident: int, method: str, params: dict) -> dict:
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": ident, "method": method, "params": params}) + "\n").encode())
+        proc.stdin.flush()
+        while True:
+            obj = json.loads(lines.get(timeout=max(0.1, deadline - time.monotonic())))
+            if obj.get("id") == ident and "method" not in obj:
+                if obj.get("error"):
+                    raise RuntimeError(_acp_message(obj["error"]))
+                return obj.get("result") or {}
+
+    try:
+        call(1, "initialize", _acp_init(agent_id))
+        if spec.get("auth"):
+            call(2, "authenticate", {"methodId": spec["auth"]})
+        session = call(3, "session/new", {"cwd": str(cwd), "mcpServers": []})
+        for option in session.get("configOptions") or []:
+            if option.get("id") == "model":
+                result["models"] = {o["value"]: o.get("name") or o["value"] for o in option.get("options") or []
+                                    if o.get("value")}
+        result.update(ok=True, detail="signed in")
+    except queue.Empty:
+        result["detail"] = "the agent did not answer in time"
+    except Exception as exc:
+        result["detail"] = str(exc)[:160]
+    finally:
+        with contextlib.suppress(Exception):
+            proc.stdin.close()
+            proc.wait(2)   # agy tidies its unpacked copy on a clean exit
+        _kill_tree(proc.pid)
+    _ACP_PROBES[agent_id] = (time.monotonic(), result)
+    return result
+
+
+def _acp_message(error) -> str:
+    """ACP errors nest the provider's own words under data.message sometimes."""
+    if not isinstance(error, dict):
+        return str(error)
+    data = error.get("data") if isinstance(error.get("data"), dict) else {}
+    message = str(error.get("message") or "")
+    detail = str(data.get("message") or "")
+    return detail if detail and detail not in message else message or str(error)
+
+
 def find(agent_id: str) -> list[str] | None:
     """The argv prefix that runs this agent, or None if it isn't installed."""
     preset = config.AGENT_PRESETS[agent_id]
@@ -249,6 +391,10 @@ def models(agent_id: str, refresh: bool = False) -> dict[str, str]:
     """What this account can actually run, asked of the CLI itself."""
     preset = config.AGENT_PRESETS[agent_id]
     fallback = dict(preset["models"])
+    if is_acp(agent_id):
+        if find(agent_id) is None:
+            return fallback
+        return _acp_probe(agent_id, refresh)["models"] or fallback
     if not preset["models_cmd"]:
         return fallback
     if refresh:
@@ -298,11 +444,13 @@ def require_exact_model(agent_id: str, model: str, refresh: bool = False) -> Non
 
 def catalog(refresh: bool = False) -> list[dict]:
     """Everything the settings window shows, detection included."""
-    out = []
-    for agent_id, preset in config.AGENT_PRESETS.items():
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(agent_id: str) -> dict:
+        preset = config.AGENT_PRESETS[agent_id]
         prefix = find(agent_id)
         signed_in, auth_detail = auth_status(agent_id) if prefix else (False, "not installed")
-        out.append(
+        return (
             {
                 "id": agent_id,
                 "label": preset["label"],
@@ -314,9 +462,13 @@ def catalog(refresh: bool = False) -> list[dict]:
                 "models": models(agent_id, refresh) if prefix else dict(preset["models"]),
                 "signed_in": signed_in,
                 "auth_detail": auth_detail,
+                "note": preset.get("note", ""),
             }
         )
-    return out
+
+    # Each check starts a CLI (ACP ones a whole agent), so ask them all at once.
+    with ThreadPoolExecutor(len(config.AGENT_PRESETS)) as pool:
+        return list(pool.map(one, config.AGENT_PRESETS))
 
 
 AUTH_STATUS_ARGS = {
@@ -334,6 +486,10 @@ def auth_status(agent_id: str) -> tuple[bool, str]:
     prefix = find(agent_id)
     if prefix is None:
         return False, "not installed"
+    if is_acp(agent_id):
+        # A session opens only when signed in. The models fetch shares this probe.
+        probe = _acp_probe(agent_id)
+        return probe["ok"], probe["detail"]
     try:
         done = subprocess.run(
             [*prefix, *AUTH_STATUS_ARGS[agent_id]],
@@ -367,7 +523,9 @@ def login(agent_id: str) -> None:
         raise RuntimeError(f"{config.AGENT_PRESETS[agent_id]['label']} is not installed")
     WORKSPACE.mkdir(parents=True, exist_ok=True)
     flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-    subprocess.Popen([*prefix, *LOGIN_ARGS[agent_id]], cwd=WORKSPACE, creationflags=flags)
+    args = config.AGENT_PRESETS[agent_id]["login"] if is_acp(agent_id) else LOGIN_ARGS[agent_id]
+    _ACP_PROBES.pop(agent_id, None)   # the next status check must ask again
+    subprocess.Popen([*prefix, *args], cwd=WORKSPACE, creationflags=flags)
 
 
 def _reminder(section: dict, seen: bool) -> str:
@@ -800,7 +958,11 @@ async def check_capabilities(
             encoded.getvalue(),
             schema,
         )
-        data = json.loads(raw.strip().strip("`").removeprefix("json").strip())
+        text = raw.strip().strip("`").removeprefix("json").strip()
+        if not text.startswith("{") and "{" in text:
+            # Engines without a native schema may wrap the object in a sentence.
+            text = text[text.index("{"):text.rfind("}") + 1]
+        data = json.loads(text)
     except Exception as e:
         return False, str(e)[:240]
     if not isinstance(data, dict) or data.get("selection") != "E1":
@@ -1421,24 +1583,32 @@ class _CodexServer:
                 future = self.pending.get(obj["id"])
                 if future and not future.done():
                     if obj.get("error"):
-                        future.set_exception(RuntimeError(str(obj["error"])))
+                        future.set_exception(RuntimeError(self._error_text(obj["error"])))
                     else:
                         future.set_result(obj.get("result") or {})
             elif "id" in obj and obj.get("method"):
-                # No tool, approval, filesystem or user-input request is valid.
-                await self._send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": obj["id"],
-                        "error": {"code": -32601, "message": "Mellow exposes no tools"},
-                    }
-                )
+                await self._answer(obj)
             elif obj.get("method"):
                 await self.events.put(obj)
-        failure = WarmUnavailable("Codex app-server exited")
+        failure = WarmUnavailable(f"{self.label} exited")
         for future in list(self.pending.values()):
             if not future.done():
                 future.set_exception(failure)
+
+    label = "Codex app-server"
+
+    def _error_text(self, error) -> str:
+        return str(error)
+
+    async def _answer(self, obj: dict) -> None:
+        # No tool, approval, filesystem or user-input request is valid.
+        await self._send(
+            {
+                "jsonrpc": "2.0",
+                "id": obj["id"],
+                "error": {"code": -32601, "message": "Mellow exposes no tools"},
+            }
+        )
 
     async def _drain_err(self) -> None:
         assert self.proc is not None and self.proc.stderr is not None
@@ -1677,6 +1847,318 @@ class _CodexServer:
             await asyncio.to_thread(shutil.rmtree, thread["dir"], ignore_errors=True)
 
 
+def _acp_usage(usage: dict) -> dict:
+    """ACP reports input apart from cache reads; Mellow counts input with them."""
+    read = int(usage.get("cachedReadTokens") or 0)
+    written = int(usage.get("cachedWriteTokens") or 0)
+    return {
+        "input_tokens": int(usage.get("inputTokens") or 0) + read + written,
+        "cached_input_tokens": read,
+        "output_tokens": int(usage.get("outputTokens") or 0),
+        "reasoning_output_tokens": int(usage.get("thoughtTokens") or 0),
+    }
+
+
+class _AcpServer(_CodexServer):
+    """One `<agent> acp` process (Cursor, OpenCode, Antigravity); one reused
+    session per purpose, the way the Codex server keeps one thread per purpose."""
+
+    def __init__(self, agent_id: str, transport: str = "warm"):
+        super().__init__()
+        self.agent_id = agent_id
+        self.label = config.AGENT_PRESETS[agent_id]["label"]
+        self.spec = _acp_spec(agent_id)
+        self.transport = transport
+        self.cwd: Path | None = None
+        self.last_usage: dict = {}
+        # request.signature -> {"id", "tokens", "turns"}
+        self.sessions: dict[tuple, dict] = {}
+
+    async def start(self) -> None:
+        try:
+            argv, self.cwd, env = await asyncio.to_thread(_acp_launch, self.agent_id)
+            self.proc = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=self.cwd,
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=1 << 24,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            self.reader = asyncio.create_task(self._read())
+            self.err_task = asyncio.create_task(self._drain_err())
+            # agy unpacks itself into TEMP on every launch.
+            await asyncio.wait_for(self._handshake(), self.spec.get("ready_timeout", ACP_READY_TIMEOUT))
+            perf.mark("agent.runtime_ready")
+        except asyncio.CancelledError:
+            await self.close()
+            raise
+        except Exception as exc:
+            await self.close()
+            raise WarmUnavailable(f"{self.label} did not start: {exc}") from exc
+
+    async def _handshake(self) -> None:
+        await self._rpc("initialize", _acp_init(self.agent_id))
+        if self.spec.get("auth"):
+            await self._rpc("authenticate", {"methodId": self.spec["auth"]})
+
+    def _error_text(self, error) -> str:
+        return _acp_message(error)
+
+    async def _answer(self, obj: dict) -> None:
+        """Every tool permission is refused; Mellow's turns need none."""
+        if obj.get("method") == "session/request_permission":
+            options = (obj.get("params") or {}).get("options") or []
+            reject = next((o.get("optionId") for o in options
+                           if str(o.get("kind", "")).startswith("reject")), None)
+            outcome = {"outcome": "selected", "optionId": reject} if reject else {"outcome": "cancelled"}
+            await self._send({"jsonrpc": "2.0", "id": obj["id"], "result": {"outcome": outcome}})
+        else:
+            # Includes Cursor's blocking ask_question / create_plan: answering
+            # with an error keeps the turn from waiting on a user who isn't there.
+            await super()._answer(obj)
+
+    async def prepare(self, requests: list[AgentRequest]) -> None:
+        """Open the sessions Mellow will ask first, so a question skips session setup."""
+        for request in requests:
+            async with self.lock:
+                if self.proc is None:
+                    return
+                if request.signature not in self.sessions:
+                    with contextlib.suppress(Exception):
+                        await self._start_session(request)
+
+    async def _start_session(self, request: AgentRequest) -> dict:
+        params: dict = {"cwd": str(self.cwd), "mcpServers": []}
+        if self.spec.get("system") == "meta" and request.system:
+            params["_meta"] = {"antigravity": {"systemPrompt": {"append": request.system}}}
+        result = await asyncio.wait_for(self._rpc("session/new", params), 20.0)
+        session_id = str(result.get("sessionId") or "")
+        if not session_id:
+            raise WarmUnavailable(f"{self.label} did not open a session")
+        options = result.get("configOptions") or []
+
+        async def put(config_id: str, value: str) -> None:
+            nonlocal options
+            reply = await asyncio.wait_for(self._rpc("session/set_config_option", {
+                "sessionId": session_id, "configId": config_id, "value": value}), 10.0)
+            # Options depend on the model (Composer has no effort), so use the reply's list.
+            options = (reply or {}).get("configOptions") or options
+
+        model = str(request.section.get("model") or "")
+        if model:
+            await put("model", model)
+        effort = next((o for o in options if o.get("category") == "thought_level"), None)
+        if effort and request.effort in {v.get("value") for v in effort.get("options") or []}:
+            await put(effort["id"], request.effort)
+        if self.spec.get("mode") and any(o.get("id") == "mode" for o in options):
+            await put("mode", self.spec["mode"])
+        session = {"id": session_id, "tokens": 0, "turns": 0}
+        self.sessions[request.signature] = session
+        return session
+
+    async def _drop_session(self, signature: tuple) -> None:
+        session = self.sessions.pop(signature, None)
+        if session is not None and self.proc is not None and self.proc.returncode is None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self._rpc("session/close", {"sessionId": session["id"]}), 1.0)
+
+    def _blocks(self, request: AgentRequest, session: dict) -> list[dict]:
+        blocks: list[dict] = []
+        if request.image is not None:
+            blocks.append({"type": "image", "mimeType": "image/jpeg",
+                           "data": base64.b64encode(request.image).decode("ascii")})
+        if request.system and not session["turns"] and self.spec.get("system") != "meta":
+            # The system prompt rides once, on the session's first turn.
+            if self.spec.get("system") == "audience":
+                blocks.append({"type": "text", "text": request.system,
+                               "annotations": {"audience": ["assistant"]}})
+            else:
+                blocks.append({"type": "text", "text": request.system})
+        text = request.user
+        if request.schema is not None:
+            text += ("\n\nReply with only a JSON object that matches this JSON schema, nothing before "
+                     "or after it: " + json.dumps(request.schema, separators=(",", ":")))
+        blocks.append({"type": "text", "text": text})
+        return blocks
+
+    async def stream(self, request: AgentRequest) -> AsyncIterator[str]:
+        accepted = completed = keep = emitted = False
+        session = None
+        prompt: asyncio.Future | None = None
+        usage: dict = {}
+        started = time.perf_counter()
+        input_sent = first_event = first_text = None
+        deadline = started + request.timeout_seconds if request.timeout_seconds else None
+        async with self.lock:
+            perf.mark(f"agent.{request.purpose}.worker_checkout")
+            try:
+                session = self.sessions.get(request.signature)
+                if session is not None and (session["tokens"] >= CONTEXT_BUDGET
+                                            or session["turns"] >= ACP_MAX_TURNS):
+                    await self._drop_session(request.signature)
+                    session = None
+                if session is None:
+                    session = await self._start_session(request)
+                session_id = session["id"]
+                if deadline is not None and not session["turns"]:
+                    # A session's first turn carries the whole system prompt: Cursor's first
+                    # do step measured 11 s warm and over 20 s soon after launch, then 3 s.
+                    deadline += request.timeout_seconds
+                while not self.events.empty():
+                    self.events.get_nowait()   # nothing queued belongs to this turn
+
+                def sent() -> None:
+                    nonlocal accepted, input_sent
+                    accepted = True   # retrying after this could duplicate usage
+                    input_sent = time.perf_counter()
+                    perf.mark(f"agent.{request.purpose}.input_sent")
+
+                prompt = asyncio.ensure_future(self._rpc(
+                    "session/prompt", {"sessionId": session_id, "prompt": self._blocks(request, session)},
+                    on_sent=sent))
+                while True:
+                    remaining = None if deadline is None else deadline - time.perf_counter()
+                    if remaining is not None and remaining <= 0:
+                        raise asyncio.TimeoutError
+                    getter = asyncio.ensure_future(self.events.get())
+                    try:
+                        done, _ = await asyncio.wait({prompt, getter}, timeout=remaining,
+                                                     return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        if not getter.done():
+                            getter.cancel()   # a cancelled Queue.get loses no event
+                    events = [getter.result()] if getter in done else []
+                    if prompt in done:
+                        result = prompt.result()   # raises the agent's error
+                        while not self.events.empty():
+                            events.append(self.events.get_nowait())
+                    elif not done:
+                        raise asyncio.TimeoutError
+                    for event in events:
+                        params = event.get("params") or {}
+                        if event.get("method") != "session/update" or params.get("sessionId") != session_id:
+                            continue
+                        update = params.get("update") or {}
+                        if first_event is None:
+                            first_event = time.perf_counter()
+                            perf.mark(f"agent.{request.purpose}.first_event")
+                        content = update.get("content") or {}
+                        if update.get("sessionUpdate") == "agent_message_chunk" and content.get("type", "text") == "text":
+                            chunk = str(content.get("text") or "")
+                            if _ACP_LEAK.match(chunk):
+                                # Cursor sometimes appends its own retry error as answer text.
+                                log.info("%s internal text dropped: %s", self.label, chunk.strip()[:120])
+                                chunk = ""
+                            if chunk:
+                                if first_text is None:
+                                    first_text = time.perf_counter()
+                                    perf.mark(f"agent.{request.purpose}.first_text")
+                                emitted = True
+                                yield chunk
+                    if prompt in done:
+                        completed = True
+                        usage = _acp_usage(result.get("usage") or {})
+                        if result.get("stopReason") not in (None, "end_turn", "max_tokens"):
+                            raise RuntimeError(f"{self.label} stopped: {result.get('stopReason')}")
+                        break
+                if not emitted:
+                    raise RuntimeError(f"{self.label} returned no speech.")
+                keep = True
+            except asyncio.TimeoutError as exc:
+                if not accepted:
+                    raise WarmUnavailable(f"{self.label} did not accept the request in time") from exc
+                await self._cancel(session, prompt)
+                if request.timeout_seconds is None:
+                    raise RuntimeError(f"{self.label} did not complete the turn in time") from exc
+                raise AgentTimeout(f"{self.label} took longer than {time.perf_counter() - started:.0f} seconds.") from exc
+            except (asyncio.CancelledError, GeneratorExit):
+                # Cancelled, or the reader stopped early (aclosing): end the turn.
+                perf.mark(f"agent.{request.purpose}.cancelled")
+                await self._cancel(session, prompt)
+                raise
+            except WarmUnavailable:
+                raise
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                raise WarmUnavailable(str(exc), accepted=accepted) from exc
+            except Exception as exc:
+                if accepted:
+                    raise
+                raise WarmUnavailable(str(exc), accepted=False) from exc
+            finally:
+                if prompt is not None and not prompt.done():
+                    prompt.cancel()
+                if session is not None:
+                    if keep:
+                        session["turns"] += 1
+                        session["tokens"] = int(usage.get("input_tokens") or 0)
+                    elif self.sessions.get(request.signature) is session:
+                        # Failed or interrupted: its conversation state is unknown.
+                        await self._drop_session(request.signature)
+                self.last_usage = usage
+                perf.record_agent(
+                    provider=self.agent_id,
+                    purpose=request.purpose,
+                    transport=self.transport,
+                    prompt_bytes=len(request.system.encode()) + len(request.user.encode()),
+                    image_bytes=len(request.image or b""),
+                    schema_bytes=len(json.dumps(request.schema).encode()) if request.schema else 0,
+                    usage=usage,
+                    accepted=accepted,
+                    started=started,
+                    first_event=first_event,
+                    first_text=first_text,
+                    input_sent=input_sent,
+                )
+
+    async def _cancel(self, session: dict | None, prompt: asyncio.Future | None) -> None:
+        """session/cancel, then give the turn a moment to end; otherwise restart."""
+        if session is None or prompt is None or prompt.done():
+            return
+        settled = False
+        with contextlib.suppress(Exception):
+            await self._notify("session/cancel", {"sessionId": session["id"]})
+            await asyncio.wait_for(asyncio.shield(prompt), 0.75)
+            settled = True
+        if not settled:
+            await self.close()
+
+    async def close(self) -> None:
+        proc = self.proc
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(Exception):
+                proc.stdin.close()
+                # agy cleans its unpacked copy out of TEMP only on a clean exit.
+                await asyncio.wait_for(proc.wait(), 2.0)
+            if proc.returncode is None:
+                await asyncio.to_thread(_kill_tree, proc.pid)
+        await super().close()
+        self.sessions = {}
+
+
+async def _acp_once(request: AgentRequest, usage_out: dict | None = None) -> AsyncIterator[str]:
+    """The ACP cold path: its own process for one turn, then gone."""
+    server = _AcpServer(request.agent_id, transport="cold")
+    try:
+        await server.start()
+        if usage_out is not None:
+            usage_out["_sent"] = True
+        async for chunk in server.stream(request):
+            yield chunk
+    finally:
+        if usage_out is not None:
+            usage_out.update(server.last_usage)
+        await server.close()
+
+
+def _cold(request: AgentRequest, usage_out: dict | None = None) -> AsyncIterator[str]:
+    if is_acp(request.agent_id):
+        return _acp_once(request, usage_out)
+    return _stream(request.agent_id, request.cold_turn(), usage_out=usage_out)
+
+
 class AgentRuntimeManager:
     """Own warm provider state while Mellow is awake."""
 
@@ -1688,7 +2170,8 @@ class AgentRuntimeManager:
         # Signatures prepared at warm-up; only these are respawned as spares.
         self.profiles: set[tuple] = set()
         self.inflight: set[_ClaudeWorker] = set()
-        self.codex: _CodexServer | None = None
+        # The Codex app-server or an ACP agent: one process, one thread per purpose.
+        self.server: _CodexServer | None = None
         self.lock = asyncio.Lock()
 
     @staticmethod
@@ -1717,19 +2200,27 @@ class AgentRuntimeManager:
             perf.mark("agent.warm_requested")
             provider = self.section.get("provider")
             try:
+                # Answer is known from config. Locator and writing register
+                # their fixed schemas at import time and are prepared too.
+                raw_system = llm.persona(cfg, "{model}")
+                display = str(self.section.get("model") or config.AGENT_PRESETS[provider]["label"])
+                answer_system = raw_system.replace("{model}", display)
+                specs = {"answer": (answer_system, None), **_PROFILE_SPECS}
+                if not cfg.get("click_enabled"):
+                    # No spare process for an ability that is switched off.
+                    specs.pop("do", None)
                 if provider == "codex":
-                    self.codex = _CodexServer()
-                    await self.codex.start()
+                    self.server = _CodexServer()
+                    await self.server.start()
+                elif is_acp(provider):
+                    self.server = _AcpServer(provider)
+                    await self.server.start()
+                    # Sessions open in the background; a question waits for one at most.
+                    asyncio.create_task(self.server.prepare([
+                        self._template_request(purpose, _with_persona(system, cfg), schema)
+                        for purpose, (system, schema) in specs.items()
+                    ]))
                 elif provider == "claude":
-                    # Answer is known from config. Locator and writing register
-                    # their fixed schemas at import time and are prepared too.
-                    raw_system = llm.persona(cfg, "{model}")
-                    display = str(self.section.get("model") or config.AGENT_PRESETS["claude"]["label"])
-                    answer_system = raw_system.replace("{model}", display)
-                    specs = {"answer": (answer_system, None), **_PROFILE_SPECS}
-                    if not cfg.get("click_enabled"):
-                        # No spare process for an ability that is switched off.
-                        specs.pop("do", None)
                     async def prepare_one(purpose, system, schema):
                         # Same helper the live request uses, or the signatures
                         # diverge and this prepared worker is never found.
@@ -1797,20 +2288,20 @@ class AgentRuntimeManager:
 
     async def stream(self, request: AgentRequest) -> AsyncIterator[str]:
         if not self.active or request.agent_id != (self.signature or (None,))[0]:
-            async for chunk in _stream(request.agent_id, request.cold_turn()):
+            async for chunk in _cold(request):
                 yield chunk
             return
         try:
-            if request.agent_id == "codex":
-                server = self.codex
+            if request.agent_id == "codex" or is_acp(request.agent_id):
+                server = self.server
                 if server is None:
-                    raise WarmUnavailable("Codex app-server is not ready")
+                    raise WarmUnavailable(f"{config.AGENT_PRESETS[request.agent_id]['label']} is not ready")
                 try:
                     async for chunk in server.stream(request):
                         yield chunk
                 except BaseException:
                     if server.proc is None and self.active:
-                        asyncio.create_task(self._rebuild_codex())
+                        asyncio.create_task(self._rebuild_server())
                     raise
                 return
             # The worker stays in the table: it serves this turn and the next,
@@ -1846,24 +2337,25 @@ class AgentRuntimeManager:
                 raise _failure(request.agent_id, str(exc)) from exc
             perf.mark(f"agent.{request.purpose}.cold_fallback")
             log.info("agent %s warm transport unavailable before acceptance; using one-shot", request.purpose)
-            async for chunk in _stream(request.agent_id, request.cold_turn()):
+            async for chunk in _cold(request):
                 yield chunk
 
-    async def _rebuild_codex(self) -> None:
+    async def _rebuild_server(self) -> None:
         async with self.lock:
-            if not self.active or not self.section or self.section.get("provider") != "codex":
+            provider = (self.section or {}).get("provider")
+            if not self.active or not (provider == "codex" or is_acp(provider)):
                 return
-            old = self.codex
-            self.codex = None
+            old = self.server
+            self.server = None
             if old is not None:
                 await old.close()
             try:
-                server = _CodexServer()
+                server = _CodexServer() if provider == "codex" else _AcpServer(provider)
                 await server.start()
-                self.codex = server
+                self.server = server
                 perf.mark("agent.replacement_ready")
             except Exception as exc:
-                log.info("Codex replacement runtime was not prepared: %s", exc)
+                log.info("%s replacement runtime was not prepared: %s", provider, exc)
 
     async def stop(self) -> None:
         async with self.lock:
@@ -1875,13 +2367,13 @@ class AgentRuntimeManager:
         self.claude = {}
         self.profiles = set()
         self.inflight.clear()
-        codex, self.codex = self.codex, None
+        server, self.server = self.server, None
         self.signature = None
         self.section = None
         for worker in workers:
             await worker.close()
-        if codex is not None:
-            await codex.close()
+        if server is not None:
+            await server.close()
 
 
 runtime = AgentRuntimeManager()
@@ -2151,11 +2643,11 @@ async def complete_isolated(
     agent_id = section["provider"]
     request = _request(
         agent_id, section, system, prompt, None,
-        schema if agent_id == "codex" else None,
+        schema if native_schema(agent_id) else None,
         purpose="memory", timeout_seconds=MEMORY_TIMEOUT,
     )
     text = ""
-    async with contextlib.aclosing(_stream(agent_id, request.cold_turn(), usage_out=usage)) as stream:
+    async with contextlib.aclosing(_cold(request, usage_out=usage)) as stream:
         async for chunk in stream:
             text += chunk
     return text.strip()
@@ -2247,7 +2739,7 @@ async def complete_grounded(
         # Claude's schema result withheld every token until the process exited
         # and made the model markedly more verbose. The same strict JSON is
         # validated locally by _agent_target. Codex keeps native enforcement.
-        schema=None if section["provider"] == "claude" else schema,
+        schema=schema if native_schema(section["provider"]) else None,
         purpose="locator",
         timeout_seconds=LOCATOR_TIMEOUT,
     )
@@ -2273,20 +2765,17 @@ async def test(cfg: dict) -> str:
     """Consume a tiny real turn — the same probe the HTTP adapters answer."""
     agent_id = cfg["llm"]["provider"]
     messages = [{"role": "user", "content": "Reply with only the word connected."}]
-    turn = _turn(
-        agent_id,
-        _probe_section(
-            agent_id,
-            cfg["llm"].get("model", ""),
-            cfg["llm"].get("agent_speed", "fast"),
-        ),
-        messages,
-    )
+    section = _probe_section(agent_id, cfg["llm"].get("model", ""), cfg["llm"].get("agent_speed", "fast"))
+    if is_acp(agent_id):
+        stream = _acp_once(_request(agent_id, section, "", messages[0]["content"], purpose="test"))
+    else:
+        stream = _stream(agent_id, _turn(agent_id, section, messages))
     chunks: list[str] = []
-    async for chunk in _stream(agent_id, turn):
-        chunks.append(chunk)
-        if len("".join(chunks)) >= 80:
-            break
+    async with contextlib.aclosing(stream):
+        async for chunk in stream:
+            chunks.append(chunk)
+            if len("".join(chunks)) >= 80:
+                break
     answer = "".join(chunks).strip()
     if not answer:
         raise RuntimeError(

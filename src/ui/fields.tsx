@@ -40,6 +40,8 @@ export type AgentInfo = {
   auth_detail: string;
   /** Models the CLI flag is known to accept. */
   models: Record<string, string>;
+  /** A caution shown under the sign-in line (Antigravity's terms). */
+  note?: string;
 };
 
 /** Which button is running. Only one action at a time makes sense. */
@@ -303,6 +305,7 @@ export function AgentFields(props: {
           {selected.auth_detail ? ` · ${selected.auth_detail}` : ""}
         </p>
       )}
+      {selected?.note && <p className="field-note">{selected.note}</p>}
       {/* One helper line (was two paragraphs). */}
       <p className="field-note">
         No API key. It signs in with your subscription, gets no tools, and

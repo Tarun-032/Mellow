@@ -462,7 +462,7 @@ async def model(prompt: dict, cfg: dict, system: str, image=None, temperature: f
     with perf.purpose(name), perf.span(name):
         kwargs = {"image": image, "temperature": temperature}
         if backend is agents:
-            claude_writer = system == AGENT_WRITER and cfg["llm"]["provider"] == "claude"
+            claude_writer = system == AGENT_WRITER and not agents.native_schema(cfg["llm"]["provider"])
             kwargs.update(
                 schema=(None if claude_writer else
                         ROUTE_SCHEMA if name == "writing_router" else
