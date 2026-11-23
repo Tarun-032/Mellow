@@ -918,6 +918,8 @@ body,
   width: calc(112 * var(--px));
   /* Enable hit-testing. */
   pointer-events: auto;
+  /* Above the pet's square hit box, which overlaps the panel's lower-right corner. */
+  z-index: 4;
 }
 
 .panel {
@@ -1119,6 +1121,127 @@ body,
   outline-offset: 0;
 }
 
+/* Type to Mellow: one line inside his own speech bubble, grows to five. */
+.prompt {
+  box-sizing: border-box;
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+  border-style: solid;
+  border-width: calc(5 * var(--px)) calc(8 * var(--px)) calc(7 * var(--px))
+    calc(6 * var(--px));
+  border-image-source: var(--coat-bubble, url("./bubble.png"));
+  border-image-slice: 5 8 7 6 fill;
+  border-image-repeat: stretch;
+  image-rendering: pixelated;
+  background-color: var(--paper);
+  background-clip: padding-box;
+}
+
+.prompt__input {
+  flex: 1;
+  min-width: 0;
+  max-height: calc(5 * 1.45em);
+  /* Same height as the button on one line. */
+  padding: 4px calc(2 * var(--px));
+  border: 0;
+  outline: 0;
+  background: transparent;
+  resize: none;
+  field-sizing: content;
+  font: 400 14px/1.45 "Pixelify Sans", ui-monospace, monospace;
+  color: var(--ink);
+  caret-color: var(--brown);
+  image-rendering: auto;
+}
+
+/* Round brown send button with an enter arrow. */
+.prompt__send {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-left: calc(2 * var(--px));
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--brown);
+  color: var(--paper);
+  cursor: pointer;
+  transition: background 120ms, opacity 120ms;
+}
+
+.prompt__send:hover:not(:disabled) {
+  background: var(--ink);
+}
+
+.prompt__send:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+
+/* Mic: plain until recording, then filled and pulsing. */
+.prompt__mic {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-left: calc(2 * var(--px));
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--brown);
+  cursor: pointer;
+  transition: background 120ms, color 120ms;
+}
+
+.prompt__mic:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--brown) 15%, transparent);
+  color: var(--ink);
+}
+
+.prompt__mic--on,
+.prompt__mic--on:hover:not(:disabled) {
+  background: var(--brown);
+  color: var(--paper);
+  animation: prompt-mic 1.1s ease-in-out infinite;
+}
+
+.prompt__mic--busy {
+  cursor: default;
+  animation: prompt-mic 0.6s ease-in-out infinite;
+}
+
+@keyframes prompt-mic {
+  50% { opacity: 0.55; }
+}
+
+.prompt__mic svg {
+  width: 19px;
+  height: 19px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: square;
+}
+
+.prompt__send svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: square;
+}
+
+.prompt__input::placeholder {
+  color: var(--brown);
+  opacity: 0.9;
+}
+
 .panel__input--time {
   flex: 0 0 auto;
   font-family: var(--panel-digits);
@@ -1245,5 +1368,12 @@ body,
   100% {
     opacity: 0;
     transform: translateY(-16px) scale(0.9);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .prompt__mic--on,
+  .prompt__mic--busy {
+    animation: none;
   }
 }

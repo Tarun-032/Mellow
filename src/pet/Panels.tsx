@@ -1,5 +1,5 @@
 import { emit } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   LIMITS,
   PHASE_LABEL,
@@ -160,6 +160,124 @@ export function PomodoroPanel({
         )}
       </div>
     </Panel>
+  );
+}
+
+/** Type to Mellow: a typed request instead of a spoken one. */
+export function PromptPanel({
+  onSend,
+  onClose,
+  onType,
+  send,
+  state,
+  dictation,
+}: {
+  onSend: (text: string) => void;
+  onClose: () => void;
+  // Keeps Mellow from dozing off mid-sentence.
+  onType: () => void;
+  send: (msg: object) => void;
+  // Sidecar state, to notice a mic that failed to start.
+  state: string;
+  dictation: { text: string; at: number } | null;
+}) {
+  const [text, setText] = useState("");
+  // off -> on (recording) -> busy (transcribing) -> off.
+  const [mic, setMic] = useState<"off" | "on" | "busy">("off");
+  const [missed, setMissed] = useState(false);
+  const micRef = useRef(mic);
+  micRef.current = mic;
+  const heard = useRef(false);
+  const input = useRef<HTMLTextAreaElement>(null);
+
+  // Borrow keyboard focus while open; Rust hands it back to the previous app.
+  // A recording left running when the box closes is stopped; its words are dropped.
+  useEffect(() => {
+    emit("pet-focus", { focus: true }).catch(() => {});
+    return () => {
+      if (micRef.current === "on") send({ type: "dictate_end" });
+      emit("pet-focus", { focus: false }).catch(() => {});
+    };
+  }, [send]);
+
+  // Spoken words land in the box for editing; nothing is sent.
+  useEffect(() => {
+    if (!dictation || micRef.current === "off") return;
+    const words = dictation.text.trim();
+    setMissed(!words);
+    if (words) setText((old) => (old.trim() ? `${old.trimEnd()} ${words}` : words).slice(0, 2000));
+    setMic("off");
+    input.current?.focus();
+  }, [dictation]);
+
+  // The mic never started or transcription failed: back to off.
+  useEffect(() => {
+    if (mic === "on" && state === "listening") heard.current = true;
+    if (state === "idle" && (mic === "busy" || (mic === "on" && heard.current))) setMic("off");
+  }, [state, mic]);
+
+  const toggleMic = () => {
+    if (mic === "off") {
+      heard.current = false;
+      setMissed(false);
+      setMic("on");
+      send({ type: "dictate_start" });
+    } else if (mic === "on") {
+      setMic("busy");
+      send({ type: "dictate_end" });
+    }
+  };
+
+  const submit = () => {
+    const request = text.trim();
+    if (request && mic === "off") onSend(request);
+  };
+
+  // Enter sends, Shift+Enter is a new line, Esc or a click on Mellow closes.
+  return (
+    <div className="prompt">
+      <textarea
+        ref={input}
+        className="prompt__input"
+        autoFocus
+        rows={1}
+        maxLength={2000}
+        placeholder={
+          mic === "on" ? "Listening..." : mic === "busy" ? "Writing it down..." : missed ? "Didn't catch that, try again" : "Ask Mellow anything..."
+        }
+        aria-label="Message for Mellow"
+        value={text}
+        onChange={(e) => {
+          setText(e.target.value);
+          onType();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            submit();
+          }
+          if (e.key === "Escape") onClose();
+        }}
+      />
+      <button
+        className={`prompt__mic prompt__mic--${mic}`}
+        onClick={toggleMic}
+        disabled={mic === "busy"}
+        aria-label={mic === "on" ? "Stop and type what I said" : "Speak instead of typing"}
+        aria-pressed={mic === "on"}
+      >
+        {/* Microphone. */}
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M8 2a2 2 0 0 0-2 2v4a2 2 0 0 0 4 0V4a2 2 0 0 0-2-2ZM4 8a4 4 0 0 0 8 0M8 12v2" />
+        </svg>
+      </button>
+      <button className="prompt__send" onClick={submit} disabled={!text.trim() || mic !== "off"} aria-label="Send">
+        {/* Enter arrow (↵). */}
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M12 3v6H4M7 6 4 9l3 3" />
+        </svg>
+      </button>
+    </div>
   );
 }
 

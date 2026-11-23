@@ -3704,6 +3704,22 @@ async def run_turn(session: Session, prompt: str) -> None:
         memory.learner.turn_ended()
 
 
+async def _dictate(session: Session, audio) -> None:
+    """Transcribe for the Type to Mellow box; the user edits and sends it."""
+    try:
+        text = await asyncio.to_thread(_transcribe_voice, audio, threading.Event())
+        if not text and session.recorder.last_stats["peak"] < stt.MIN_PEAK:
+            await asyncio.to_thread(session.recorder.reopen)
+        await send(session.ws, type="dictation", text=text)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        await send(session.ws, type="error", message=errors.message(exc))
+    finally:
+        with suppress(WebSocketDisconnect, RuntimeError):
+            await send(session.ws, type="state", state="idle")
+
+
 @perf.timed("transcription")
 def _transcribe_voice(audio, cancelled):
     # Serialize local transcription.
@@ -3785,7 +3801,7 @@ async def handle(session: Session, msg: dict) -> None:
     ws = session.ws
     kind = msg.get("type")
     received = time.perf_counter()
-    if meetings.manager.active and kind in {"ptt_start", "ptt_end", "text", "writing_retry"}:
+    if meetings.manager.active and kind in {"ptt_start", "ptt_end", "dictate_start", "dictate_end", "text", "writing_retry"}:
         await send(ws, type="error", message="Meeting transcription is active. Stop the meeting before talking to Mellow.")
         return
 
@@ -3949,6 +3965,27 @@ async def handle(session: Session, msg: dict) -> None:
         session.turn = asyncio.create_task(perf.run(
             _voice_turn(session, audio), perf.Turn("voice", received)
         ))
+
+    elif kind == "dictate_start":
+        # Type to Mellow's mic: record like push-to-talk, but only return the words.
+        session.wake_mic()
+        await session.abort(preserve_guide=True)
+        if standby():
+            await send(ws, type="error", message=PET_ONLY_LINE)
+            await send(ws, type="state", state="idle")
+            return
+        session.ptt_cancelled = threading.Event()
+        session.ptt_pending = asyncio.create_task(_listen_when_ready(session))
+
+    elif kind == "dictate_end":
+        await session.cancel_ptt_start()
+        if not session.recorder.active:
+            await send(ws, type="state", state="idle")
+            return
+        audio = session.recorder.stop()
+        await session.stop_meter()
+        await send(ws, type="state", state="thinking")
+        session.turn = asyncio.create_task(_dictate(session, audio))
 
     elif kind == "text":
         memory.learner.turn_started()
