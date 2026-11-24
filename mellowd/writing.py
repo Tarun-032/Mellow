@@ -9,7 +9,7 @@ import re
 import threading
 import uuid
 
-from mellowd import agents, capture, config, llm, perf, reflex, sessions, tts
+from mellowd import agents, capture, config, llm, perf, point, reflex, sessions, tts
 from mellowd import writing_input as desktop
 
 log = logging.getLogger("mellowd.writing")
@@ -685,6 +685,17 @@ async def handle(session, prompt: str, send, *, discard_preparation=None) -> boo
             return False
 
         target = await where(writer)
+        if route is None and target.error.startswith(desktop.NOT_TEXT) and clear_spoken_dictation(prompt):
+            # Words to type, but the focus is on something that can't take text:
+            # say so plainly rather than answering them as chat.
+            kind = target.error.rstrip(".").rsplit(" ", 1)[-1]
+            what = f"I can't type into that, it's a {point.INTERACTIVE[kind]}." if kind in point.INTERACTIVE \
+                else "I can't type there."
+            await asyncio.to_thread(sessions.record, "writing_route", intent="dictation", app=target.app,
+                                    editable=False, field_error=target.error, local=True)
+            await asyncio.to_thread(sessions.record, "user_said", text=prompt)
+            await feedback(session, send, f"{what} Click a text box and say it again.", True)
+            return True
         if route is None and not target.error and clear_spoken_dictation(prompt):
             route = {
                 "intent": "dictation",

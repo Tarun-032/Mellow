@@ -185,6 +185,12 @@ KEYS = ("enter", "escape", "ctrl+s", "ctrl+t", "ctrl+w", "ctrl+a", "ctrl+c", "ct
         "volume_up", "volume_down", "play_pause", "next_track", "prev_track")
 
 
+def window_alive(hwnd: int) -> bool:
+    """Is the window still open and showing? A clicked Close takes it away."""
+    user = C.windll.user32
+    return bool(hwnd) and bool(user.IsWindow(hwnd)) and bool(user.IsWindowVisible(hwnd))
+
+
 def in_front(hwnd: int) -> bool:
     """Is this app's window the one that receives keys right now?"""
     user = _user()

@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 import threading
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Awaitable, Callable
@@ -317,15 +318,21 @@ class Speaker:
         self._queue: asyncio.Queue[str | _Beat | None] = asyncio.Queue()
         self._task: asyncio.Task | None = None
         self._talking = False
+        self._opening = False
 
     def begin(self) -> None:
         self._queue = asyncio.Queue()
         self._talking = False
+        self._opening = True
         self._task = asyncio.create_task(self._run())
 
     async def speak(self, text: str) -> None:
         if text := clean_for_speech(text):
-            await self._queue.put(text)
+            # A long first sentence starts at its first comma: synthesis time grows with length.
+            pieces = _first_clause(text) if self._opening else [text]
+            self._opening = False
+            for piece in pieces:
+                await self._queue.put(piece)
 
     async def speak_beat(self, text: str, before: Callable[[], Awaitable[bool]]) -> None:
         """Prebuffer speech, but verify/move its pointer only at playback time.
@@ -336,6 +343,7 @@ class Speaker:
         the sequence without playing this clip or any prefetched later one.
         """
         if text := clean_for_speech(text):
+            self._opening = False
             for index, chunk in enumerate(_beat_chunks(text)):
                 await self._queue.put(_Beat(chunk, before) if index == 0 else chunk)
 
@@ -354,6 +362,10 @@ class Speaker:
 
     async def stop(self) -> None:
         """Barge-in. Cuts off playback immediately."""
+        if not _ack_idle.is_set():
+            # A quick reply plays outside the queue; it stops with everything else.
+            sd.stop()
+            heard()
         if self._task is None or self._task.done():
             if self._task is not None:
                 # An explicit interruption discards a completed failure, but
@@ -365,6 +377,7 @@ class Speaker:
             return
         # sd.stop() FIRST
         sd.stop()
+        heard()
         self._task.cancel()
         with suppress(asyncio.CancelledError):
             await self._task
@@ -426,6 +439,54 @@ class Speaker:
 
     @staticmethod
     def _submit(samples, rate):
+        # The answer never talks over a quick reply that is still playing.
+        _ack_idle.wait(ACK_WAIT)
         perf.mark("first_audio_submitted")
         perf.mark("first_sound")
+        try:
+            sd.play(samples, rate, blocking=True)
+        finally:
+            heard()
+
+
+ACK_WAIT = 2.0  # longest an answer waits behind a quick reply
+_ack_idle = threading.Event()
+_ack_idle.set()
+_last_sound = 0.0  # time.monotonic() when Mellow's speaker last went quiet
+
+
+def heard() -> None:
+    """Mellow's own sound ends now (played out or cut off)."""
+    global _last_sound
+    _last_sound = time.monotonic()
+
+
+def last_sound() -> float:
+    return _last_sound
+
+
+def _tone(start_hz: float, end_hz: float, seconds: float = 0.045, level: float = 0.12):
+    """A short soft sweep with smooth edges: a cue, not a word."""
+    n = int(SAMPLE_RATE * seconds)
+    phase = 2 * np.pi * np.cumsum(np.linspace(start_hz, end_hz, n)) / SAMPLE_RATE
+    return (np.sin(phase) * np.hanning(n) * level).astype(np.float32)
+
+
+# Press rises, release falls; the same in every voice.
+CUES = {"press": _tone(660, 990), "release": _tone(880, 590)}
+
+
+def cue(name: str) -> None:
+    """Non-blocking. Only the press cue may play while the mic is live; it never reaches a transcript."""
+    sd.play(CUES[name], SAMPLE_RATE)
+
+
+def play_ack(samples, rate) -> None:
+    """A quick reply, outside the sentence queue. Blocking; run it in a thread."""
+    _ack_idle.clear()
+    perf.mark("first_sound")
+    try:
         sd.play(samples, rate, blocking=True)
+    finally:
+        heard()
+        _ack_idle.set()

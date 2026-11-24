@@ -109,6 +109,76 @@ def match(text: str) -> Reflex | None:
     return None
 
 
+# ---- Orders that name a window ------------------------------------------------
+
+_WIN_VERB = re.compile(r"^(?:move|snap|put|drag|push|shift|take|send|dock|minimi[sz]e|maximi[sz]e)\b", re.I)
+_NAMED = re.compile(r"\b(?:the|my)\s+(?P<name>[a-z][\w.+-]*)", re.I)
+_NOT_A_NAME = {"left", "right", "side", "screen", "window", "top", "bottom", "whole", "current", "front", "same", "other",
+               "it", "this", "that", "the", "my", "a", "an", "to", "everything", "them"}
+# Spoken names whose window goes by another name.
+ALIASES = {"terminal": ("windowsterminal", "openconsole", "conhost", "powershell", "cmd.exe", "terminal", "command prompt"),
+           "explorer": ("explorer.exe", "file explorer"), "files": ("explorer.exe", "file explorer")}
+
+
+def window_order(text: str) -> tuple[str, str] | None:
+    """(intent, name) for "move/snap/minimize/maximize the <name> ...", else None.
+
+    Unnamed orders ("move it to the left") stay with match(); this is only for a named window.
+    """
+    if not text or _ASKS.search(text):
+        return None
+    order = clean(text)
+    if not _WIN_VERB.match(order):
+        return None
+    low = order.lower()
+    intent = ("minimize" if re.search(r"\bminimi[sz]e", low) else
+              "maximize" if re.search(r"\bmaximi[sz]e|\bfull\s*screen", low) else
+              "snap_left" if re.search(r"\bleft\b", low) else
+              "snap_right" if re.search(r"\bright\b", low) else None)
+    if intent is None:
+        return None
+    # "move chrome ..." names it right after the verb; "take the terminal and ..." after "the".
+    after_verb = re.match(r"^\w+\s+(?P<name>[a-z][\w.+-]*)", order, re.I)
+    for found in [after_verb, *_NAMED.finditer(order)]:
+        if found and found["name"].lower() not in _NOT_A_NAME:
+            return intent, found["name"].lower()
+    return None
+
+
+def names(name: str, app: str, title: str) -> bool:
+    """Does this window go by the spoken name?"""
+    haystack = f"{app} {title}".lower()
+    return any(word in haystack for word in ALIASES.get(name, (name,)))
+
+
+def windows_named(name: str) -> list[int]:
+    """Visible top-level windows (not Mellow's) that go by `name`."""
+    user, found = C.windll.user32, []
+
+    def each(hwnd, _):
+        if user.IsWindowVisible(hwnd) and not user.GetWindow(hwnd, 4) and not _ours(hwnd):  # GW_OWNER: top level only
+            n = user.GetWindowTextLengthW(hwnd)
+            if n:
+                buf = C.create_unicode_buffer(n + 1)
+                user.GetWindowTextW(hwnd, buf, n + 1)
+                if names(name, capture._process_name(_pid(hwnd)), buf.value):
+                    found.append(int(hwnd))
+        return True
+
+    # capture.py declares EnumWindows' callback type; ctypes accepts only that one.
+    declared = user.EnumWindows.argtypes
+    proc = declared[0] if declared else C.WINFUNCTYPE(C.c_bool, W.HWND, W.LPARAM)
+    user.EnumWindows(proc(each), 0)
+    return found
+
+
+def for_window(intent: str) -> Reflex:
+    if intent.startswith("snap_"):
+        side = intent[5:]
+        return Reflex(intent, ("win+" + side,), f"Snapped it {side}.")
+    return Reflex(intent, (), "Minimized." if intent == "minimize" else "Maximized.")
+
+
 # ---- Dictation shortcut -------------------------------------------------------
 
 _DICTATE = re.compile(

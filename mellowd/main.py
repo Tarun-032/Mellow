@@ -19,7 +19,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from mellowd import (
-    act, agents, capture, click, config, do, drawing, errors, guide, llm, locator, meetings, memory, perf, point, reflex, remind, research, sessions, stt, transport, tts, visual_explanation, writing,
+    acks, act, agents, capture, click, config, do, drawing, errors, guide, llm, locator, meetings, memory, perf, point, reflex, remind, research, sessions, stt, transport, tts, visual_explanation, writing,
 )
 from mellowd.version import PROTOCOL, SERVICE, VERSION
 
@@ -136,6 +136,8 @@ async def warm_models() -> None:
         except Exception:
             # First use retries.
             log.exception("%s warm-up failed", name)
+    # Quick replies in this voice, made in the background (loaded from disk after the first time).
+    acks.prepare(cfg)
     if agent_task is not None:
         try:
             await agent_task
@@ -335,6 +337,8 @@ async def put_config(body: dict):
         config.save(cfg)
     except (TypeError, ValueError, json.JSONDecodeError) as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    # A new voice gets its quick replies made now, not at the next request.
+    acks.prepare(cfg)
     if engine_changed:
         await _reset_for_engine_change()
     elif previous.get("writing_enabled") != cfg.get("writing_enabled"):
@@ -1768,7 +1772,10 @@ async def _do_click(session, state, step, shot, confirmed) -> tuple[str, str]:
     perf.mark("click_sent")
     await asyncio.to_thread(sessions.record, "clicked", label=name, source=target.source, double=double)
     await asyncio.sleep(0.15)
-    if (await asyncio.to_thread(capture.foreground))[0].lower() in {"mellow.exe", "mellowd.exe"}:
+    # A Close that worked takes its window away and Windows may hand focus to Mellow's
+    # own window; only a window that is still there can have missed the click.
+    if (await asyncio.to_thread(click.window_alive, shot.hwnd)
+            and (await asyncio.to_thread(capture.foreground))[0].lower() in {"mellow.exe", "mellowd.exe"}):
         log.warning("click on %r was caught by Mellow's own window", name)
         return "", "My own window caught that click, so it didn't reach the app. Try once more."
     return f"{'double-clicked' if double else 'clicked'} {name}", ""
@@ -3696,28 +3703,45 @@ async def run_turn(session: Session, prompt: str) -> None:
             prompt = rest
         if prompt and await _reflex(session, cfg, prompt):
             return
+        if prompt and await _window_order(session, cfg, prompt):
+            return
         if prompt and cfg.get("writing_enabled") and await writing.verbatim(session, prompt, send):
             return
         if prompt and await _everyday(session, cfg, prompt):
             return
+        # From here the model is needed: say so at once, in the active voice.
+        ack = _Ack(session, cfg) if prompt and cfg.get("ai_enabled") else None
         # "Use my computer": an order to click, type, close or chain steps runs the loop.
         if (prompt and cfg.get("click_enabled") and cfg.get("ai_enabled")
                 and cfg["llm"]["mode"] in ("cloud", "agent") and llm.vision_ok(cfg["llm"])
                 and (capture.wants_do(prompt) or _follows_task(session, prompt)
                      or await _for_the_screen(session, prompt))):
+            ack.say("do")
             await _do(session, prompt)
             return
+        draws = bool(prompt) and visual_explanation.requested(
+            prompt, automatic=cfg.get("drawing_enabled", False), history=session.history)
+        # Pointing, drawing or reading the screen: "Let me look."; anything else the model answers: "Let me check."
+        looks = "look" if prompt and (draws or capture.wants_pointing(prompt) or capture.wants_screen(prompt)) else "check"
         if prompt and (cfg.get("ai_enabled") and cfg["llm"]["mode"] in ("cloud", "agent")
-                and llm.vision_ok(cfg["llm"]) and capture.wants_pointing(prompt)
-                and not visual_explanation.requested(prompt, automatic=cfg.get("drawing_enabled", False), history=session.history)):
+                and llm.vision_ok(cfg["llm"]) and capture.wants_pointing(prompt) and not draws):
+            ack.say("look")
             await _hide_point(session)
             prepared = asyncio.create_task(_prepare_pointing(session, prompt))
-        if cfg.get("writing_enabled") and prompt and not visual_explanation.requested(prompt, automatic=cfg.get("drawing_enabled", False), history=session.history):
+        if cfg.get("writing_enabled") and prompt and not draws:
+            route = writing.fast_route(prompt, session.writer.last is not None)
+            if ack is not None and route is not None:
+                # Dictation is typed silently. Unclear words may be dictation too, so they
+                # get no reply yet; the one before answer() covers them if they're not.
+                intent = route["intent"]
+                ack.say("write" if intent in ("composition", "revision") else "" if intent == "dictation" else looks)
             if prepared is None:
                 await _hide_point(session)
             options = {"discard_preparation": lambda: _discard_preparation(prepared)} if prepared is not None else {}
             if await writing.handle(session, prompt, send, **options):
                 return
+        if ack is not None:
+            ack.say(looks)
         if prepared is None:
             await answer(session, prompt)
         else:
@@ -3745,6 +3769,40 @@ async def run_turn(session: Session, prompt: str) -> None:
         memory.learner.turn_ended()
 
 
+class _Ack:
+    """At most one quick reply per turn, in the active voice; none until that voice's set is ready."""
+
+    def __init__(self, session: Session, cfg: dict) -> None:
+        self.session, self.cfg, self.used = session, cfg, False
+
+    def say(self, name: str) -> None:
+        """name "" uses up the turn's reply without saying anything."""
+        if self.used:
+            return
+        self.used = True
+        found = acks.clip(self.cfg, name) if name else None
+        if found is None:
+            return
+        self.session.last_ack = (acks.PHRASES[name], time.monotonic())
+        perf.mark("ack_" + name)
+        asyncio.create_task(asyncio.to_thread(tts.play_ack, *found))
+
+
+def _own_ack(session: Session, text: str) -> bool:
+    """The transcript is only the quick reply Mellow just said (the mic heard him).
+
+    Never while a spoken yes is awaited: there "Sure" is the user's answer.
+    """
+    said, at = getattr(session, "last_ack", None) or ("", 0.0)
+    if not said or time.monotonic() - at > OWN_ACK_SECONDS or getattr(session, "do_pending", None):
+        return False
+    words = lambda s: re.findall(r"[a-z']+", s.lower())
+    return bool(words(text)) and words(text) == words(said)
+
+
+OWN_ACK_SECONDS = 8.0
+
+
 async def _reflex(session: Session, cfg: dict, prompt: str, begin=True, last=True) -> bool:
     """A plain one-key order ("close this tab", "volume up"), done at once."""
     found = reflex.match(prompt)
@@ -3758,6 +3816,36 @@ async def _reflex(session: Session, cfg: dict, prompt: str, begin=True, last=Tru
     perf.mark("reflex_" + found.intent)
     log.info("reflex: %s", found.intent)
     await _done_locally(session, cfg, prompt, lambda speak: _deliver(session, said, speak), begin, last)
+    return True
+
+
+async def _window_order(session: Session, cfg: dict, prompt: str) -> bool:
+    """"Move the terminal to the left": an order for a named window, never text to type.
+
+    Done when that window is in front; otherwise said plainly (moving a window
+    that's behind others is a later feature). A name no open window goes by
+    ("move the button to the left") is not a window order and goes on as before.
+    """
+    found = reflex.window_order(prompt)
+    if found is None:
+        return False
+    intent, name = found
+    named = await asyncio.to_thread(reflex.windows_named, name)
+    if not named:
+        return False
+    front_app, front_title = await asyncio.to_thread(capture.foreground)
+    if not cfg.get("click_enabled"):
+        said = "Moving windows needs Use my computer, in Settings."
+    elif reflex.names(name, front_app, front_title):
+        said = await asyncio.to_thread(reflex.run, reflex.for_window(intent))
+    else:
+        perf.mark("window_not_in_front")
+        said = f"{name[:1].upper() + name[1:]} isn't in front. Click it and ask again."
+    if not said:
+        return False
+    perf.mark("window_order_" + intent)
+    log.info("window order: %s %s", intent, name)
+    await _done_locally(session, cfg, prompt, lambda speak: _deliver(session, said, speak))
     return True
 
 
@@ -3896,6 +3984,11 @@ async def _voice_turn(session: Session, audio) -> None:
         if meetings.manager.active or session.writer.cancelled.is_set():
             perf.outcome("cancelled")
             return
+        if _own_ack(session, text):
+            log.info("dropped a transcript that was only Mellow's own quick reply")
+            perf.outcome("own_voice")
+            await send(session.ws, type="state", state="idle")
+            return
         if not text and session.recorder.last_stats["peak"] < stt.MIN_PEAK:
             await asyncio.to_thread(session.recorder.reopen)
             text_shown = "that was too quiet — say it again"
@@ -3941,7 +4034,8 @@ async def _listen_when_ready(session: Session) -> None:
         if (cancelled.is_set() or not session.alive or not session.awake
                 or not session.mic_ready or meetings.manager.active or standby()):
             return
-        await asyncio.to_thread(session.recorder.start, cancelled)
+        # The pre-roll must not carry Mellow's own last words into the take.
+        await asyncio.to_thread(session.recorder.start, cancelled, tts.last_sound())
         if cancelled.is_set():
             return
         await send(session.ws, type="state", state="listening")
@@ -4104,6 +4198,10 @@ async def handle(session: Session, msg: dict) -> None:
             await send(ws, type="reply_chunk", text=PET_ONLY_LINE)
             await send(ws, type="state", state="idle")
             return
+        if cfg["tts"]["speak"]:
+            # After abort(), which stops his speech: a cue that he is listening.
+            # Off the loop: opening the output stream takes ~0.13 s.
+            asyncio.create_task(asyncio.to_thread(tts.cue, "press"))
         # Field capture starts immediately after cancellation has settled. It
         # now overlaps microphone readiness instead of waiting behind it.
         await _writing_start(session, writing_finding)
@@ -4120,6 +4218,8 @@ async def handle(session: Session, msg: dict) -> None:
         if msg.get("monitor") is not None and session.turn_monitor is None:
             log.warning("ignored an invalid cursor monitor on ptt_end")
         audio = session.recorder.stop()
+        if config.load()["tts"]["speak"]:
+            asyncio.create_task(asyncio.to_thread(tts.cue, "release"))
         await session.stop_meter()
         await send(ws, type="state", state="thinking")
         # Keep transcription cancellable.
