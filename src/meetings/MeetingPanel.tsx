@@ -17,6 +17,8 @@ export function MeetingPanel({ status, connectionError, refresh, onClose, onView
   const [devices, setDevices] = useState<Devices | null>(null);
   const [microphone, setMicrophone] = useState("");
   const [output, setOutput] = useState("");
+  const [people, setPeople] = useState("");
+  const [labelling, setLabelling] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   // Speech settings still have to load before Start: a failure here means we
@@ -29,6 +31,7 @@ export function MeetingPanel({ status, connectionError, refresh, onClose, onView
     request<{ settings: { stt: { mode: string; provider: string; input_device: string | null } } }>("/config")
       .then(() => setReady(true))
       .catch(e => setError(e.message));
+    request<{ enabled: boolean }>("/meetings/speaker-settings").then(s => setLabelling(s.enabled)).catch(() => {});
   }, []);
   // Focusable up front: a <select> opens its native popup before onFocus lands,
   // and the set_focus that followed was dismissing the open list.
@@ -43,6 +46,7 @@ export function MeetingPanel({ status, connectionError, refresh, onClose, onView
       const result = await request<{ levels?: Record<string, number> }>(`/meetings/${name}`, {
         method: "POST", body: JSON.stringify(name === "start" || name === "levels" ? {
           title, microphone: microphone === "" ? null : Number(microphone), output: output === "" ? null : Number(output),
+          people: labelling && people !== "" ? Number(people) : null,
         } : {}),
       });
       if (name === "levels" && result.levels) setLevels(result.levels);
@@ -93,6 +97,10 @@ export function MeetingPanel({ status, connectionError, refresh, onClose, onView
           {devices?.outputs.map(d => <option key={d.id} value={d.id}>{d.name.replace(" [Loopback]", "")}</option>)}
         </select>
       </label>
+      {labelling && <label>People on the call <span className="panel__hint">(optional, counting you)</span>
+        <input className="panel__input" type="number" min={2} max={20} value={people} onChange={e => setPeople(e.target.value)} placeholder="e.g. 5" />
+        <span className="panel__hint">Keeps speaker labels from splitting one voice into several. Set it before you start.</span>
+      </label>}
       <div className="panel__row panel__row--buttons">
         <button type="button" className="panel__btn panel__btn--wide" disabled={busy || !devices || !!connectionError} onClick={() => void action("levels")}>Check audio levels (2s)</button>
       </div>

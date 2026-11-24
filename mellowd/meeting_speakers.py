@@ -23,6 +23,7 @@ MAX_FINGERPRINTS = 3000
 # Conservative experimental starting points, NOT accuracy claims or synthetic tuning.
 MATCH, MARGIN, UPDATE, UPDATE_MARGIN = .65, .12, .8, .2
 CLUSTER_DISTANCE = .35
+MIN_SHARE = .03  # a final group with less voice evidence than this joins the voice it sounds most like (AMI-tuned)
 POWERSET = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1],
                      [1, 1, 0], [1, 0, 1], [0, 1, 1]], dtype=np.float32)
 
@@ -151,6 +152,41 @@ def cluster(vectors, threshold=CLUSTER_DISTANCE):
     return [root(i) for i in range(n)]
 
 
+def regroup(vectors, weights, labels, share=MIN_SHARE, max_speakers=None):
+    """Merge any group under `share` of the voice evidence into the group it sounds most
+    like (fragments of one voice find each other first), then the most similar pairs
+    until at most max_speakers remain."""
+    keys = list(dict.fromkeys(labels))
+    if len(keys) < 2:
+        return list(labels)
+    vectors, weights = np.asarray(vectors), np.asarray(weights, dtype=float)
+    index = np.array([keys.index(k) for k in labels])
+    sums = np.stack([(vectors[index == g] * weights[index == g, None]).sum(axis=0) for g in range(len(keys))])
+    mass = np.array([weights[index == g].sum() for g in range(len(keys))])
+    unit = sums / np.maximum(np.linalg.norm(sums, axis=1, keepdims=True), 1e-8)
+    similarity = unit @ unit.T
+    np.fill_diagonal(similarity, -np.inf)
+    alive = np.ones(len(keys), dtype=bool)
+    owner = np.arange(len(keys))
+    while alive.sum() > 1:
+        rows = alive & (mass < share * mass.sum())
+        if not rows.any():
+            if not max_speakers or alive.sum() <= max_speakers:
+                break
+            rows = alive
+        a, b = np.unravel_index(np.argmax(np.where(rows[:, None], similarity, -np.inf)), similarity.shape)
+        if mass[a] < mass[b]:
+            a, b = b, a
+        sums[a] += sums[b]; mass[a] += mass[b]; mass[b] = 0
+        owner[owner == b] = a
+        alive[b] = False
+        unit[a] = sums[a] / max(np.linalg.norm(sums[a]), 1e-8)
+        similarity[a] = similarity[:, a] = unit @ unit[a]
+        similarity[~alive] = similarity[:, ~alive] = -np.inf
+        similarity[a, a] = -np.inf
+    return [keys[owner[g]] for g in index]
+
+
 def row_label(start, end, turns, *, timing_tolerance=0.):
     coverage = Counter()
     speech = 0.
@@ -179,8 +215,9 @@ def row_label(start, end, turns, *, timing_tolerance=0.):
 
 class Timeline:
     """Worker-owned rolling audio, stitched windows and meeting-local vectors."""
-    def __init__(self, engine):
+    def __init__(self, engine, max_speakers=None):
         self.engine = engine
+        self.max_speakers = max_speakers
         self.audio = np.empty(0, dtype=np.float32)
         self.begin = self.end = self.next_window = None
         self.previous = None
@@ -317,7 +354,7 @@ class Timeline:
             # Borderline matches remain unknown instead of seeding a duplicate voice.
             if scores[best] > MATCH - MARGIN:
                 return
-        if duration >= 2:
+        if duration >= 2 and (not self.max_speakers or len(self.centroids) < self.max_speakers):
             self.centroids.append(turn.vector.copy())
             turn.speaker = f"Speaker {len(self.centroids)}"
 
@@ -359,7 +396,9 @@ class Timeline:
             if turn.vector is not None and (turn.evidence or turn.end - turn.start) >= 2:
                 unique.setdefault(id(turn.vector), turn)
         retained = list(unique.values())
-        labels = cluster([t.vector for t in retained])
+        vectors = [t.vector for t in retained]
+        labels = regroup(vectors, [t.evidence or t.end - t.start for t in retained],
+                         cluster(vectors), max_speakers=self.max_speakers)
         for turn in self.turns:
             turn.speaker = UNKNOWN
         names = {}
@@ -410,10 +449,11 @@ class Timeline:
 
 class Worker:
     """Capture callback only enqueues; any failure disables labels, never recording."""
-    def __init__(self, engine=None, on_failure=None):
-        self.timeline = Timeline(engine or Models())
+    def __init__(self, engine=None, on_failure=None, max_speakers=None):
+        self.timeline = Timeline(engine or Models(), max_speakers)
         self.on_failure = on_failure or (lambda message: None)
         self.queue = queue.Queue(maxsize=300)  # 30s of Capture's 100ms frames
+        self.dropped = 0
         self.failed = threading.Event()
         self.stop = threading.Event()
         self.lock = threading.Lock()
@@ -432,7 +472,8 @@ class Worker:
             # Capture gives ownership of a new array; no copy or inference here.
             self.queue.put_nowait((data, begin))
         except queue.Full:
-            self.failed.set()
+            # Drop the frame; Timeline.feed sees the time jump and closes a boundary.
+            self.dropped += 1
 
     def boundary(self):
         if not self.failed.is_set():
@@ -490,8 +531,8 @@ class Worker:
         self.stop.set()
         self.thread.join()
         result = self.snapshot()[1]
-        log.info("speaker worker finished: final=%s failed=%s turns=%d worker_cpu=%.2fs finalize=%.2fs",
-                 final, self.failed.is_set(), len(result), self.cpu_seconds, self.finalize_seconds)
+        log.info("speaker worker finished: final=%s failed=%s turns=%d dropped=%.1fs worker_cpu=%.2fs finalize=%.2fs",
+                 final, self.failed.is_set(), len(result), self.dropped / 10, self.cpu_seconds, self.finalize_seconds)
         with self.lock:
             self.result = []
         return result

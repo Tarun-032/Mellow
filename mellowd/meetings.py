@@ -203,7 +203,7 @@ class Manager:
             self.capture = None
             raise
 
-    async def start(self, title, microphone=None, output=None):
+    async def start(self, title, microphone=None, output=None, people=None):
         async with self.lock:
             if self.active:
                 raise RuntimeError("A meeting is already active. Stop it before starting another.")
@@ -230,8 +230,10 @@ class Manager:
                 if self.cfg.get("meeting_speakers_enabled", False):
                     try:
                         loop = asyncio.get_running_loop()
+                        # The microphone is always You, so remote voices number at most people - 1.
                         self.speakers = await asyncio.to_thread(meeting_speakers.Worker,
-                            on_failure=lambda message: loop.call_soon_threadsafe(self.speaker_failure, message))
+                            on_failure=lambda message: loop.call_soon_threadsafe(self.speaker_failure, message),
+                            max_speakers=people - 1 if people else None)
                     except Exception:
                         log.exception("Speaker models unavailable; using source labels")
                         self.warning = "Speaker models are unavailable. This meeting uses You and Other participants."
@@ -470,6 +472,7 @@ class Start(BaseModel):
     title: str = Field(default="", max_length=160)
     microphone: int | None = Field(default=None, ge=0)
     output: int | None = Field(default=None, ge=0)
+    people: int | None = Field(default=None, ge=2, le=20)  # everyone on the call, counting you
 
 
 class SpeakerSetting(BaseModel):
@@ -522,7 +525,7 @@ async def status():
 @router.post("/start")
 async def start(body: Start):
     try:
-        return await manager.start(body.title, body.microphone, body.output)
+        return await manager.start(body.title, body.microphone, body.output, body.people)
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from exc
 
