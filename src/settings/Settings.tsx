@@ -14,7 +14,11 @@ import {
   Preset,
   request,
   Transport,
+  ENGINE_HINTS,
   type AgentInfo,
+  type TtsEngine,
+  type TtsEngineInfo,
+  type TtsSettings,
 } from "../ui/fields";
 import { CoatEditor } from "./CoatEditor";
 import { type Coat } from "../ui/coat";
@@ -42,9 +46,7 @@ type SettingsData = {
     local_model: string;
     input_device: string | null;
   };
-  tts: Transport & {
-    local_voice: string;
-    voice: string;
+  tts: TtsSettings & {
     speech_speed: number;
     speak: boolean;
   };
@@ -75,6 +77,7 @@ type ConfigResponse = {
   presets: Record<Capability, Record<string, Preset>>;
   stt_models: Record<string, string>;
   tts_voices: Record<string, string>;
+  tts_engines: Record<TtsEngine, TtsEngineInfo>;
   reasoning_efforts: string[];
   vision_modes: string[];
   default_prompt: string;
@@ -278,7 +281,10 @@ export default function Settings() {
     useState<EngineSaveAction | null>(null);
   const [presets, setPresets] = useState<Record<Capability, Record<string, Preset>> | null>(null);
   const [sttModels, setSttModels] = useState<Record<string, string>>({});
-  const [ttsVoices, setTtsVoices] = useState<Record<string, string>>({});
+  const [ttsEngines, setTtsEngines] = useState<Partial<Record<TtsEngine, TtsEngineInfo>>>({});
+  // The on-device voice being downloaded from this page, if any.
+  const [engineDownload, setEngineDownload] =
+    useState<{ engine: TtsEngine; pct: number; error: string } | null>(null);
   const [efforts, setEfforts] = useState<string[]>([""]);
   const [visionModes, setVisionModes] = useState<string[]>(["auto"]);
   const [defaultPrompt, setDefaultPrompt] = useState("");
@@ -400,7 +406,7 @@ export default function Settings() {
         setSavedEngineKey(engineKey(config.settings));
         setPresets(config.presets);
         setSttModels(config.stt_models);
-        setTtsVoices(config.tts_voices);
+        setTtsEngines(config.tts_engines);
         setEfforts(config.reasoning_efforts);
         setVisionModes(config.vision_modes);
         setDefaultPrompt(config.default_prompt);
@@ -422,6 +428,50 @@ export default function Settings() {
     window.addEventListener("focus", loadHistory);
     return () => window.removeEventListener("focus", loadHistory);
   }, []);
+
+  /** Download an on-device voice without switching to it. */
+  const downloadEngine = async (engine: TtsEngine) => {
+    if (!form) return;
+    setEngineDownload({ engine, pct: 0, error: "" });
+    try {
+      await request("/models/download", {
+        method: "POST",
+        body: JSON.stringify({
+          which: "tts",
+          settings: { ...form, tts: { ...form.tts, mode: "local", local_engine: engine } },
+        }),
+      });
+    } catch (error) {
+      setEngineDownload({ engine, pct: 0, error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+
+  // Poll while a voice downloads; the sidecar's engine list is the truth when it stops.
+  const downloading = engineDownload && !engineDownload.error ? engineDownload.engine : null;
+  useEffect(() => {
+    if (!downloading) return;
+    const tick = setInterval(async () => {
+      try {
+        const { tts } = await request<{ tts: { state: string; done: number; total: number; error: string } }>(
+          "/models/progress",
+        );
+        if (tts.state === "running" || tts.state === "idle") {
+          const pct = tts.total > 0 ? Math.min(99, Math.round((tts.done / tts.total) * 100)) : 0;
+          setEngineDownload((cur) => (cur ? { ...cur, pct } : cur));
+          return;
+        }
+        const config = await request<ConfigResponse>("/config");
+        setTtsEngines(config.tts_engines);
+        if (config.tts_engines[downloading].downloaded) setEngineDownload(null);
+        else if (tts.state === "failed") {
+          setEngineDownload({ engine: downloading, pct: 0, error: tts.error || "The download failed partway." });
+        } else void downloadEngine(downloading); // another voice's download finished first
+      } catch {
+        /* keep the last known */
+      }
+    }, 500);
+    return () => clearInterval(tick);
+  }, [downloading]);
 
   /** Patch one capability's fields. Every field in the form goes through here. */
   const patch = (name: Capability, fields: Partial<SettingsData[Capability]>) => {
@@ -933,7 +983,7 @@ export default function Settings() {
                   name="tts"
                   value={form.tts.mode}
                   entries={[
-                    ["local", "On device", "Kokoro, offline and instant"],
+                    ["local", "On device", "Offline and instant"],
                     ["cloud", "Cloud", "Use a hosted voice"],
                   ]}
                   onChange={(mode) => chooseMode("tts", mode as Mode)}
@@ -996,21 +1046,29 @@ export default function Settings() {
                   </>
                 ) : (
                   <>
-                    <label>
-                      Model name
-                      <input value="Kokoro v1.0 (kokoro-v1.0.onnx)" readOnly />
-                    </label>
-                    <label>
-                      Voice
-                      <select
-                        value={form.tts.local_voice}
-                        onChange={(event) => patch("tts", { local_voice: event.target.value })}
-                      >
-                        {Object.entries(ttsVoices).map(([value, label]) => (
-                          <option key={value} value={value}>{label}</option>
-                        ))}
-                      </select>
-                    </label>
+                    <EnginePicker
+                      engines={ttsEngines}
+                      value={form.tts.local_engine}
+                      download={engineDownload}
+                      onPick={(id) => patch("tts", { local_engine: id })}
+                      onDownload={(id) => void downloadEngine(id)}
+                    />
+                    {engineDownload?.error && <Notice kind="error">{engineDownload.error}</Notice>}
+                    {ttsEngines[form.tts.local_engine] && (
+                      <label>
+                        Voice
+                        <select
+                          value={form.tts[ttsEngines[form.tts.local_engine]!.voice_key]}
+                          onChange={(event) =>
+                            patch("tts", { [ttsEngines[form.tts.local_engine]!.voice_key]: event.target.value })
+                          }
+                        >
+                          {Object.entries(ttsEngines[form.tts.local_engine]!.voices).map(([value, label]) => (
+                            <option key={value} value={value}>{label}</option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
                   </>
                 )}
                 <label>
@@ -1518,4 +1576,112 @@ export default function Settings() {
     </main>
   );
 
+}
+
+/** On-device voice model: a bar that opens a list; a missing model downloads from its own icon. */
+function EnginePicker(props: {
+  engines: Partial<Record<TtsEngine, TtsEngineInfo>>;
+  value: TtsEngine;
+  download: { engine: TtsEngine; pct: number; error: string } | null;
+  onPick: (engine: TtsEngine) => void;
+  onDownload: (engine: TtsEngine) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const bar = useRef<HTMLButtonElement>(null);
+  const busy = props.download !== null && !props.download.error;
+  const current = props.engines[props.value];
+
+  useEffect(() => {
+    if (!open) return;
+    const away = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setOpen(false);
+      bar.current?.focus();
+    };
+    document.addEventListener("pointerdown", away);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", away);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+
+  return (
+    <div className="engine-picker" ref={root}>
+      <span className="engine-picker__label" id="engine-picker-label">Voice model</span>
+      <button
+        ref={bar}
+        className="engine-picker__bar"
+        type="button"
+        aria-expanded={open}
+        aria-controls="engine-picker-list"
+        aria-labelledby="engine-picker-label engine-picker-current"
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="engine-picker__name" id="engine-picker-current">{current?.label ?? props.value}</span>
+        <span className="engine-picker__hint">{ENGINE_HINTS[props.value]}</span>
+        <svg className="engine-picker__chevron" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M4 6l4 4 4-4" />
+        </svg>
+      </button>
+      <ul className="engine-picker__list" id="engine-picker-list" data-open={open} inert={!open}>
+        {(Object.entries(props.engines) as [TtsEngine, TtsEngineInfo][]).map(([id, info]) => {
+          const mine = props.download?.engine === id ? props.download : null;
+          const state = info.downloaded ? "ready" : mine && !mine.error ? "loading" : "missing";
+          return (
+            <li className="engine-picker__row" key={id} data-current={id === props.value}>
+              <button
+                className="engine-picker__pick"
+                type="button"
+                disabled={!info.downloaded}
+                aria-current={id === props.value}
+                onClick={() => {
+                  props.onPick(id);
+                  setOpen(false);
+                  bar.current?.focus();
+                }}
+              >
+                <span className="engine-picker__name">{info.label}</span>
+                <span className="engine-picker__hint">{ENGINE_HINTS[id]}</span>
+              </button>
+              <span className="engine-picker__state" key={state} data-state={state}>
+                {state === "ready" ? (
+                  <svg viewBox="0 0 16 16" role="img" aria-label={`${info.label} is downloaded`}>
+                    <path d="M3.5 8.5l3 3 6-7" />
+                  </svg>
+                ) : state === "loading" ? (
+                  <svg
+                    className="engine-picker__spinner"
+                    viewBox="0 0 16 16"
+                    role="img"
+                    aria-label={`Downloading ${info.label}, ${mine!.pct}%`}
+                  >
+                    <title>{`${mine!.pct}%`}</title>
+                    <circle cx="8" cy="8" r="6" />
+                  </svg>
+                ) : (
+                  <button
+                    className="engine-picker__download"
+                    type="button"
+                    disabled={busy}
+                    aria-label={`Download ${info.label}, ${info.size_mb}MB`}
+                    title={`Download, ${info.size_mb}MB`}
+                    onClick={() => props.onDownload(id)}
+                  >
+                    <svg viewBox="0 0 16 16" aria-hidden="true">
+                      <path d="M8 2.5v8M4.5 7.5L8 11l3.5-3.5M3 13.5h10" />
+                    </svg>
+                  </button>
+                )}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
 }

@@ -155,6 +155,26 @@ KOKORO_VOICES = {
     "bm_george": "George · male, UK",
 }
 
+# KittenTTS 2 Nano's English voices, keyed as in its voices_en.npz.
+KITTEN_VOICES = {
+    "grace": "Grace · soothing nurse, female",
+    "eleanor": "Eleanor · somber historian, female",
+    "martha": "Martha · weathered radio journalist, female",
+    "serena": "Serena · gentle yoga instructor, female",
+    "iris": "Iris · hushed museum guide, female",
+    "edith": "Edith · soft grandmother, female",
+    "otis": "Otis · rumbling blues musician, male",
+    "vincent": "Vincent · hushed museum guide, male",
+    "max": "Max · energetic sports announcer, male",
+    "danny": "Danny · cheerful podcast host, male",
+}
+
+# On-device voice engines: engine -> (label, approximate download in MB, the voice setting it uses, voices).
+TTS_ENGINES = {
+    "kitten": ("KittenTTS", 29, "kitten_voice", KITTEN_VOICES),
+    "kokoro": ("Kokoro", 337, "local_voice", KOKORO_VOICES),
+}
+
 # Passed straight through to the provider as `reasoning_effort`
 REASONING_EFFORTS = ("", "none", "default", "low", "medium", "high")
 
@@ -232,8 +252,11 @@ DEFAULTS = {
     },
     "tts": {
         "mode": "local",
+        # Kokoro for configs written before Kitten existed; onboarding picks Kitten for new users.
+        "local_engine": "kokoro",
         # af_heart is the highest-graded voice Kokoro ships (A).
         "local_voice": "af_heart",
+        "kitten_voice": "grace",
         "provider": "openai",
         "base_url": "https://api.openai.com/v1",
         "api_key": "",
@@ -460,10 +483,13 @@ def validate(candidate: dict) -> dict:
     stt.pop("input_channel", None)
 
     tts = cfg["tts"]
-    local_voice = str(tts.get("local_voice", "")).strip()
-    if local_voice not in KOKORO_VOICES:
-        raise ValueError(f"unsupported voice: {local_voice or '(empty)'}")
-    tts["local_voice"] = local_voice
+    if tts.get("local_engine") not in TTS_ENGINES:
+        raise ValueError(f"unsupported voice engine: {tts.get('local_engine') or '(empty)'}")
+    for _, _, key, voices in TTS_ENGINES.values():
+        voice = str(tts.get(key, "")).strip()
+        if voice not in voices:
+            raise ValueError(f"unsupported voice: {voice or '(empty)'}")
+        tts[key] = voice
     # Optional, like reasoning_effort
     tts["voice"] = str(tts.get("voice", "")).strip()
     # Except on ElevenLabs, where the voice is a path segment.

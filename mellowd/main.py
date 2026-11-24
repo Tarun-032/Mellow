@@ -128,6 +128,8 @@ async def warm_models() -> None:
     for name, loader in (("stt", stt.load), ("tts", tts.load)):
         if cfg[name]["mode"] != "local":
             continue
+        if name == "tts":
+            _download_progress["tts"]["engine"] = cfg["tts"]["local_engine"]
         try:
             # Loader signatures differ.
             await asyncio.to_thread(loader, progress=_progress_cb(name))
@@ -303,6 +305,11 @@ async def get_config():
         "presets": config.PRESETS,
         "stt_models": config.STT_MODELS,
         "tts_voices": config.KOKORO_VOICES,
+        "tts_engines": {
+            engine: {"label": label, "size_mb": size, "voice_key": key, "voices": voices,
+                     "downloaded": tts.available(engine)}
+            for engine, (label, size, key, voices) in config.TTS_ENGINES.items()
+        },
         # Keep the form in sync.
         "reasoning_efforts": list(config.REASONING_EFFORTS),
         "vision_modes": list(config.VISION_MODES),
@@ -495,7 +502,7 @@ async def test_tts(body: dict):
     return {
         "ok": True,
         "backend": tts.backend(cfg),
-        "voice": section["voice"] if section["mode"] == "cloud" else section["local_voice"],
+        "voice": section["voice"] if section["mode"] == "cloud" else tts.backend(cfg).split("/", 1)[1],
         "seconds": round(len(samples) / rate, 2),
     }
 
@@ -504,7 +511,7 @@ async def test_tts(body: dict):
 
 _download_progress: dict[str, dict] = {
     "stt": {"state": "idle", "name": "", "done": 0, "total": 0, "error": "", "base": 0},
-    "tts": {"state": "idle", "name": "", "done": 0, "total": 0, "error": "", "base": 0},
+    "tts": {"state": "idle", "name": "", "done": 0, "total": 0, "error": "", "base": 0, "engine": ""},
 }
 _download_tasks: dict[str, asyncio.Task] = {}
 
@@ -569,6 +576,9 @@ async def start_model_download(body: dict):
     _download_progress[which].update(
         state="running", name="", done=0, total=0, error="", base=0
     )
+    if which == "tts":
+        # Settings downloads either engine; this says which one the bar belongs to.
+        _download_progress["tts"]["engine"] = cfg["tts"]["local_engine"]
     _download_tasks[which] = asyncio.create_task(_run_download(which, cfg))
     return {"ok": True}
 

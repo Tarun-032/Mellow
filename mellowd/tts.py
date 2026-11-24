@@ -1,8 +1,9 @@
-"""Text to speech with Kokoro-82M. kokoro-onnx runs on ONNX Runtime"""
+"""Text to speech on device with KittenTTS 2 Nano or Kokoro-82M, both on ONNX Runtime, or a hosted voice."""
 
 import asyncio
 import logging
 import re
+import threading
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Awaitable, Callable
@@ -12,11 +13,11 @@ import httpx
 import numpy as np
 import sounddevice as sd
 
-from mellowd import config, errors, models, perf, wav
+from mellowd import config, errors, kitten, models, perf, wav
 
 log = logging.getLogger("mellowd.tts")
 
-# What Kokoro emits. A hosted voice may use any rate
+# What Kokoro and Kitten emit. A hosted voice may use any rate
 SAMPLE_RATE = 24_000
 MAX_CHARS = 180  # force a sentence break past this so speech can start
 
@@ -34,37 +35,59 @@ ELEVEN_SPEED = (0.7, 1.2)
 # wav, not the default mp3, for the same reason as _cloud_synth
 ELEVEN_FORMAT = "wav_24000"
 
-_kokoro = None
+# The files each on-device engine needs, in models.URLS.
+ENGINE_FILES = {
+    "kokoro": ("kokoro-v1.0.onnx", "voices-v1.0.bin"),
+    "kitten": tuple(kitten.FILES.values()),
+}
+_engines: dict = {}
+_load_lock = threading.Lock()
 
 
-def local_available() -> bool:
-    """True only when both files needed for an offline voice are complete."""
-    return models.available("kokoro-v1.0.onnx") and models.available("voices-v1.0.bin")
+def available(engine: str) -> bool:
+    """True only when every file an engine needs is complete."""
+    return all(models.available(name) for name in ENGINE_FILES[engine])
+
+
+def local_available(cfg: dict | None = None) -> bool:
+    """The chosen on-device engine is downloaded."""
+    return available((cfg or config.load())["tts"]["local_engine"])
+
+
+def _open(engine: str, progress):
+    paths = [models.ensure(name, progress) for name in ENGINE_FILES[engine]]
+    if engine == "kitten":
+        return kitten.Kitten(dict(zip(kitten.FILES, paths)))
+    from kokoro_onnx import Kokoro
+
+    return Kokoro(str(paths[0]), str(paths[1]))
+
+
+def _create(engine: str, k, text: str, section: dict, speed: float):
+    if engine == "kitten":
+        return k.create(text, voice=section["kitten_voice"], speed=speed)
+    return k.create(text, voice=section["local_voice"], speed=speed, lang="en-us")
 
 
 def load(progress=None, cfg: dict | None = None):
-    """Load once and keep warm."""
-    global _kokoro
-    if _kokoro is not None:
-        return _kokoro
-
-    from kokoro_onnx import Kokoro
-
-    onnx = models.ensure("kokoro-v1.0.onnx", progress)
-    voices = models.ensure("voices-v1.0.bin", progress)
-    k = Kokoro(str(onnx), str(voices))
-
-    # Constructing the model proves nothing — the step 3 CUDA bug hid behind exactly this.
+    """Download if needed, load once per engine and keep warm."""
     cfg = cfg or config.load()
-    samples, rate = k.create(
-        "ready", voice=cfg["tts"]["local_voice"], speed=1.0, lang="en-us"
-    )
-    if samples is None or len(samples) == 0:
-        raise RuntimeError("kokoro loaded but produced no audio")
-
-    _kokoro = k
-    log.info("kokoro ready, voice=%s, %dHz", cfg["tts"]["local_voice"], rate)
-    return _kokoro
+    engine = cfg["tts"]["local_engine"]
+    # Checked before the lock too, so speech never waits behind another engine's download.
+    # The files must still be there, or a deleted model would "download" instantly and stay missing.
+    if engine in _engines and available(engine):
+        return _engines[engine]
+    with _load_lock:
+        if engine in _engines and available(engine):
+            return _engines[engine]
+        k = _open(engine, progress)
+        # Constructing the model proves nothing — the step 3 CUDA bug hid behind exactly this.
+        samples, rate = _create(engine, k, "ready", cfg["tts"], 1.0)
+        if samples is None or len(samples) == 0:
+            raise RuntimeError(f"{engine} loaded but produced no audio")
+        _engines[engine] = k
+    log.info("%s ready, %s, %dHz", engine, backend(cfg), rate)
+    return k
 
 
 _MARKDOWN = re.compile(r"[*_`#>|]+")
@@ -254,21 +277,13 @@ def voices(cfg: dict | None = None) -> list[dict]:
     ]
 
 
-def _kokoro_synth(text: str, section: dict) -> tuple[np.ndarray, int]:
-    return load().create(
-        text,
-        voice=section["local_voice"],
-        speed=section["speech_speed"],
-        lang="en-us",
-    )
-
-
 @perf.timed("speech_synthesis")
 def synth(text: str, cfg: dict | None = None) -> tuple[np.ndarray, int]:
     """Blocking."""
-    section = (cfg or config.load())["tts"]
+    cfg = cfg or config.load()
+    section = cfg["tts"]
     if section["mode"] != "cloud":
-        return _kokoro_synth(text, section)
+        return _create(section["local_engine"], load(cfg=cfg), text, section, section["speech_speed"])
     if section["provider"] == "elevenlabs":
         return _elevenlabs_synth(text, section)
     return _cloud_synth(text, section)
@@ -279,7 +294,8 @@ def backend(cfg: dict | None = None) -> str:
     section = (cfg or config.load())["tts"]
     if section["mode"] == "cloud":
         return f"{section['provider']}/{section['model']}"
-    return f"kokoro/{section['local_voice']}"
+    engine = section["local_engine"]
+    return f"{engine}/{section[config.TTS_ENGINES[engine][2]]}"
 
 
 # How many synthesised sentences may sit ahead of the one being played.
