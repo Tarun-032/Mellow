@@ -374,6 +374,7 @@ def _paste_keys(user) -> bool:
         entry.type, entry.ki.vk, entry.ki.flags = 1, vk, flags
     user.SendInput.argtypes = [W.UINT, C.POINTER(_Input), C.c_int]
     count = user.SendInput(4, keys, C.sizeof(_Input))
+    perf.mark("action_sent")
     if count != 4:
         # Release only the keys this operation may have pressed.
         user.SendInput(2, C.cast(C.byref(keys, 2 * C.sizeof(_Input)), C.POINTER(_Input)), C.sizeof(_Input))

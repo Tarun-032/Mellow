@@ -9,7 +9,7 @@ import re
 import threading
 import uuid
 
-from mellowd import agents, capture, config, llm, perf, sessions, tts
+from mellowd import agents, capture, config, llm, perf, reflex, sessions, tts
 from mellowd import writing_input as desktop
 
 log = logging.getLogger("mellowd.writing")
@@ -560,6 +560,31 @@ async def feedback(session, send, text: str, speak=False):
             await session.speaker.speak(sentence)
         await session.speaker.finish()
     await send(session.ws, type="state", state="idle")
+
+
+async def verbatim(session, prompt: str, send, fresh: bool = False) -> bool:
+    """Dictation shortcut: "type hello world" goes into the focused field exactly as said.
+
+    No model call. Anything asking for structure or composition (reflex.verbatim
+    says None) and a turn with no editable field keep the usual path.
+    """
+    words = reflex.verbatim(prompt)
+    if words is None:
+        return False
+    if fresh:
+        # Read the focused field again: an earlier part may have opened a new window.
+        session.writer.target = None
+        session.writer.finding = asyncio.create_task(asyncio.to_thread(desktop.resolve, FIND_SECONDS))
+    target = await where(session.writer)
+    if target.error:
+        return False
+    perf.mark("writing_verbatim")
+    await asyncio.to_thread(sessions.record, "user_said", text=prompt)
+    await asyncio.to_thread(sessions.record, "writing_route", intent="dictation", app=target.app,
+                            editable=True, field_error="", local=True)
+    await _insert(session, send, {"target": target, "text": desktop.clean_text(words, target.terminal),
+                                  "previous": None, "intent": "dictation", "say": ""})
+    return True
 
 
 async def _insert(session, send, pending):

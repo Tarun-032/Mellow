@@ -29,6 +29,8 @@ class Turn:
         self.pointer = []
         self.visual = []
         self.marks = {}
+        # Small numbers about the turn (e.g. spoken clip length), never content.
+        self.notes = {}
         self.outcome = "completed"
         self.closed = False
         self.lock = threading.Lock()
@@ -54,12 +56,21 @@ class Turn:
                     "duration_ms": round((time.perf_counter() - self.started) * 1000, 3),
                     "marks_ms": dict(self.marks), "stages": list(self.stages),
                     "agent_calls": list(self.agent_calls),
-                    "pointer": list(self.pointer), "visual": list(self.visual)}
+                    "pointer": list(self.pointer), "visual": list(self.visual),
+                    **({"notes": dict(self.notes)} if self.notes else {})}
 
 
 def mark(name):
     if turn := _current.get():
         turn.mark(name)
+
+
+def note(name, value):
+    """Attach one number to the turn (first value wins)."""
+    if (turn := _current.get()) and isinstance(value, (int, float)):
+        with turn.lock:
+            if not turn.closed:
+                turn.notes.setdefault(name, round(value, 3))
 
 
 def marker():

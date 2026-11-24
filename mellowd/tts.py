@@ -411,4 +411,5 @@ class Speaker:
     @staticmethod
     def _submit(samples, rate):
         perf.mark("first_audio_submitted")
+        perf.mark("first_sound")
         sd.play(samples, rate, blocking=True)
