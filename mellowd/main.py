@@ -3379,7 +3379,11 @@ async def answer(session: Session, prompt: str, prepared=None) -> None:
     # Route screen requests.
     wants_pointer = capture.wants_pointing(prompt)
     pointing = sighted and wants_pointer
-    asked = sighted and (capture.wants_screen(prompt) or pointing)
+    # Naming an app that's open on screen ("… in Claude") means that window, not the app in general.
+    named = await asyncio.to_thread(reflex.open_app_named, prompt) if sighted else ""
+    if named:
+        perf.mark("screen_named_app")
+    asked = sighted and (capture.wants_screen(prompt) or pointing or bool(named))
     # Selected target.
     aimed: point.Target | None = None
     # Answer generated alongside target selection.
@@ -3399,6 +3403,7 @@ async def answer(session: Session, prompt: str, prepared=None) -> None:
     try:
         did = False
         if draw_requested:
+            session.looked_at = time.monotonic()
             reply = await _visual_answer(session, prompt, {**cfg, "memory": remembered}, speak, partial)
             # Normal history/logging and final speech cleanup still apply.
             # None: nothing to draw on, so answer as if drawings were off.
@@ -3420,7 +3425,11 @@ async def answer(session: Session, prompt: str, prepared=None) -> None:
         if not asked and not draw_requested:
             # The model decides: [SEARCH:] for a quick fact, [RESEARCH:] for a report.
             web = {} if cfg.get("research_enabled", True) else None
-            first = {**cfg, "llm": {**cfg["llm"], "web": True}} if web is not None else cfg
+            # Facts for its own look decision, so a follow-up about the screen looks again.
+            front_app = (await asyncio.to_thread(capture.foreground))[0].rsplit(".", 1)[0]
+            looked_last = time.monotonic() - getattr(session, "looked_at", -1e9) < LOOKED_RECENTLY
+            ask = {**cfg, "llm": {**cfg["llm"], "front_app": front_app, "looked_last": looked_last}}
+            first = {**ask, "llm": {**ask["llm"], "web": True}} if web is not None else ask
             reply, asked, _ = await _pass(
                 session,
                 first,
@@ -3448,6 +3457,7 @@ async def answer(session: Session, prompt: str, prepared=None) -> None:
             reply = await _visual_answer(session, prompt, cfg, speak, partial)
             asked = reply is None
         if asked:
+            session.looked_at = time.monotonic()
             # Show screen processing.
             await send(ws, type="state", state="looking")
             # Pointing uses a smaller frame.
@@ -3729,11 +3739,11 @@ async def run_turn(session: Session, prompt: str) -> None:
             await _hide_point(session)
             prepared = asyncio.create_task(_prepare_pointing(session, prompt))
         if cfg.get("writing_enabled") and prompt and not draws:
-            route = writing.fast_route(prompt, session.writer.last is not None)
-            if ack is not None and route is not None:
-                # Dictation is typed silently. Unclear words may be dictation too, so they
-                # get no reply yet; the one before answer() covers them if they're not.
-                intent = route["intent"]
+            if ack is not None:
+                # Only words that say so go into a box; everything else is a question for Mellow.
+                route = writing.fast_route(prompt, session.writer.last is not None)
+                intent = route["intent"] if route else "conversation"
+                # Dictation is typed silently.
                 ack.say("write" if intent in ("composition", "revision") else "" if intent == "dictation" else looks)
             if prepared is None:
                 await _hide_point(session)
@@ -3801,6 +3811,8 @@ def _own_ack(session: Session, text: str) -> bool:
 
 
 OWN_ACK_SECONDS = 8.0
+# A question this soon after one answered from the screen is told so (see llm._screen_facts).
+LOOKED_RECENTLY = 180.0
 
 
 async def _reflex(session: Session, cfg: dict, prompt: str, begin=True, last=True) -> bool:

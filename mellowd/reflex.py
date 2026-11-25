@@ -172,6 +172,32 @@ def windows_named(name: str) -> list[int]:
     return found
 
 
+# What people call an app, by its process name; any other process goes by its own name.
+SPOKEN = {"windowsterminal": ("terminal",), "explorer": ("file explorer", "explorer"),
+          "code": ("vs code", "visual studio code"), "msedge": ("edge",), "winword": ("word",),
+          "powerpnt": ("powerpoint",), "olk": ("outlook",), "ms-teams": ("teams",)}
+
+
+def open_app_named(text: str) -> str:
+    """The app a sentence names that has a window showing right now ("… in Claude"), or ""."""
+    user, low, found = C.windll.user32, (text or "").lower(), []
+
+    def each(hwnd, _):
+        if (user.IsWindowVisible(hwnd) and not user.IsIconic(hwnd) and not user.GetWindow(hwnd, 4)
+                and user.GetWindowTextLengthW(hwnd) and not _ours(hwnd)):
+            stem = os.path.splitext(capture._process_name(_pid(hwnd)).lower())[0]
+            for name in SPOKEN.get(stem, (stem,) if len(stem) >= 4 and stem.isalpha() else ()):
+                if re.search(rf"\b{re.escape(name)}\b", low):
+                    found.append(name)
+                    return False
+        return True
+
+    declared = user.EnumWindows.argtypes
+    proc = declared[0] if declared else C.WINFUNCTYPE(C.c_bool, W.HWND, W.LPARAM)
+    user.EnumWindows(proc(each), 0)
+    return found[0] if found else ""
+
+
 def for_window(intent: str) -> Reflex:
     if intent.startswith("snap_"):
         side = intent[5:]

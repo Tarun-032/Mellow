@@ -9,7 +9,7 @@ import re
 import threading
 import uuid
 
-from mellowd import agents, capture, config, llm, perf, point, reflex, sessions, tts
+from mellowd import agents, capture, config, llm, perf, reflex, sessions, tts
 from mellowd import writing_input as desktop
 
 log = logging.getLogger("mellowd.writing")
@@ -376,16 +376,6 @@ def fast_route(text: str, has_last_draft: bool = False) -> dict | None:
     return None
 
 
-def clear_spoken_dictation(text: str) -> bool:
-    """Whether focused-field speech is plainly content rather than a request."""
-    words = re.findall(r"[A-Za-z0-9']+", text)
-    return (
-        len(words) >= 5
-        and "?" not in text
-        and not re.search(r"\b(?:you|your|mellow)\b", text, re.IGNORECASE)
-    )
-
-
 def parse_object(raw: str, keys: set[str]) -> dict:
     raw = raw.strip()
     if raw.startswith("```json\n") and raw.endswith("```"):
@@ -670,100 +660,26 @@ async def handle(session, prompt: str, send, *, discard_preparation=None) -> boo
     insertion_started = False
     try:
         route = fast_route(prompt, writer.last is not None)
-        local_route = route is not None
-        if route is not None and route["intent"] == "conversation":
+        # Words go into a box only when they say so ("type …", "write this down …",
+        # "write / draft / help me write …"). Anything else is said to Mellow and is
+        # answered by the main path, which can see the screen; nothing is guessed.
+        if route is None or route["intent"] == "conversation":
             perf.mark("writing_route_local")
-            await asyncio.to_thread(
-                sessions.record,
-                "writing_route",
-                intent="conversation",
-                app="",
-                editable=False,
-                field_error="",
-                local=True,
-            )
+            await asyncio.to_thread(sessions.record, "writing_route", intent="conversation",
+                                    app="", editable=False, field_error="", local=True)
             return False
-
         target = await where(writer)
-        if route is None and target.error.startswith(desktop.NOT_TEXT) and clear_spoken_dictation(prompt):
-            # Words to type, but the focus is on something that can't take text:
-            # say so plainly rather than answering them as chat.
-            kind = target.error.rstrip(".").rsplit(" ", 1)[-1]
-            what = f"I can't type into that, it's a {point.INTERACTIVE[kind]}." if kind in point.INTERACTIVE \
-                else "I can't type there."
-            await asyncio.to_thread(sessions.record, "writing_route", intent="dictation", app=target.app,
-                                    editable=False, field_error=target.error, local=True)
-            await asyncio.to_thread(sessions.record, "user_said", text=prompt)
-            await feedback(session, send, f"{what} Click a text box and say it again.", True)
-            return True
-        if route is None and not target.error and clear_spoken_dictation(prompt):
-            route = {
-                "intent": "dictation",
-                "needs_context": False,
-                "explain": False,
-            }
-            local_route = True
         visible, image = "", None
-        combined = None
-        if route is None:
-            if cfg["llm"].get("mode") == "agent":
-                # Ambiguous agent writing is classified and generated together.
-                # If the words explicitly reference the screen, collect that
-                # evidence before the one and only provider request.
-                pre_context = bool(VISIBLE_CONTEXT.search(prompt) or capture.wants_screen(prompt))
-                if pre_context and cfg["llm"].get("vision") != "off":
-                    visible, image = await _screen_context(session, send, target, cfg)
-                combined = parse_combined(await model({
-                    "speech": prompt,
-                    "known_intent": "",
-                    "app": target.app,
-                    "window_title": target.title,
-                    "field_label": target.label,
-                    "editable": not bool(target.error),
-                    "existing_text": field_excerpt(target),
-                    "visible_context": visible,
-                    "has_last_draft": writer.last is not None,
-                    "last_draft": writer.last.text if writer.last else "",
-                    "recent_conversation": session.history[-6:] if EARLIER_DIALOGUE.search(prompt) else [],
-                    "structure_hint": structure_hint(prompt),
-                    "terminal_single_line": target.terminal,
-                }, cfg, AGENT_WRITER, image, temperature=DRAFT_HEAT))
-                route = {key: combined[key] for key in ("intent", "needs_context", "explain")}
-            else:
-                route = parse_route(await model({"speech": prompt, "app": target.app,
-                    "window": target.title, "editable": not bool(target.error),
-                    "has_last_draft": writer.last is not None}, cfg, ROUTER,
-                    temperature=ROUTER_HEAT))
-        else:
-            perf.mark("writing_route_local")
-            log.info("writing intent resolved locally as %s", route["intent"])
+        perf.mark("writing_route_local")
+        log.info("writing intent resolved locally as %s", route["intent"])
         if token.is_set():
             return True
-        if route["intent"] == "conversation" and explicit_composition(prompt):
-            route = {**route, "intent": "composition"}
-        if route["intent"] != "conversation" and discard_preparation is not None:
+        if discard_preparation is not None:
             # Restore the capture UI before writing can capture or insert anything.
             await discard_preparation()
         await asyncio.to_thread(sessions.record, "writing_route", intent=route["intent"],
                                 app=target.app, editable=not bool(target.error),
-                                field_error=target.error,
-                                local=local_route)
-        if route["intent"] == "conversation":
-            if combined is None:
-                # Not a writing turn, and it never looked like one on screen:
-                # let the ordinary streaming worker answer it.
-                return False
-            answer = combined["answer"].strip()
-            if not answer:
-                raise ValueError("Combined writing response omitted its answer")
-            await asyncio.to_thread(sessions.record, "user_said", text=prompt)
-            session.history.extend([
-                {"role": "user", "content": prompt},
-                {"role": "assistant", "content": answer},
-            ])
-            session.history[:] = session.history[-20:]
-            await feedback(session, send, answer, True)
-            return True
+                                field_error=target.error, local=True)
         # Only now is this certainly writing, so only now does Mellow say so.
         await status(session, send, "thinking", message="Writing…")
         await asyncio.to_thread(sessions.record, "user_said", text=prompt)
@@ -777,35 +693,25 @@ async def handle(session, prompt: str, send, *, discard_preparation=None) -> boo
                 await status(session, send, "idle")
                 await feedback(session, send, "Screen access is off. Describe the context, or enable Vision in Settings.", True)
                 return True
-            if combined is not None:
-                # The single ambiguous call has already completed. Do not paste
-                # a draft it says depended on evidence it never received, and do
-                # not spend a second model call after capturing it.
-                combined["text"] = ""
-                combined["say"] = combined["say"] or "Describe what this refers to, and I can write it safely."
-            else:
-                visible, image = await _screen_context(session, send, target, cfg)
-        if combined is None:
-            system = AGENT_WRITER if cfg["llm"]["mode"] == "agent" else GENERATOR
-            raw = await model({
-                "speech": prompt,
-                "known_intent": route["intent"] if cfg["llm"]["mode"] == "agent" else None,
-                "intent": route["intent"],
-                "needs_context": route["needs_context"],
-                "explain": route["explain"],
-                "visible_context": visible,
-                "field_label": target.label,
-                "app": target.app,
-                "window_title": target.title,
-                "existing_text": field_excerpt(target),
-                "recent_conversation": session.history[-6:] if EARLIER_DIALOGUE.search(prompt) else [],
-                "last_draft": previous.text if previous else "",
-                "structure_hint": structure_hint(prompt),
-                "terminal_single_line": target.terminal,
-            }, cfg, system, image, temperature=DRAFT_HEAT)
-            draft = parse_combined(raw) if cfg["llm"]["mode"] == "agent" else parse_draft(raw)
-        else:
-            draft = combined
+            visible, image = await _screen_context(session, send, target, cfg)
+        system = AGENT_WRITER if cfg["llm"]["mode"] == "agent" else GENERATOR
+        raw = await model({
+            "speech": prompt,
+            "known_intent": route["intent"] if cfg["llm"]["mode"] == "agent" else None,
+            "intent": route["intent"],
+            "needs_context": route["needs_context"],
+            "explain": route["explain"],
+            "visible_context": visible,
+            "field_label": target.label,
+            "app": target.app,
+            "window_title": target.title,
+            "existing_text": field_excerpt(target),
+            "recent_conversation": session.history[-6:] if EARLIER_DIALOGUE.search(prompt) else [],
+            "last_draft": previous.text if previous else "",
+            "structure_hint": structure_hint(prompt),
+            "terminal_single_line": target.terminal,
+        }, cfg, system, image, temperature=DRAFT_HEAT)
+        draft = parse_combined(raw) if cfg["llm"]["mode"] == "agent" else parse_draft(raw)
         if token.is_set():
             return True
         text = desktop.clean_text(draft["text"], target.terminal)
