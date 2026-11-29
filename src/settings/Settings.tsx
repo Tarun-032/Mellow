@@ -897,6 +897,7 @@ export default function Settings() {
                       placeholder="A model you have pulled in Ollama"
                       spellCheck={false}
                     />
+                    <span className="field-note">Best for quick commands and simple questions. For screen help and drawing, use Cloud or Agent.</span>
                   </label>
                 )}
                 {form.ai_enabled && testButton("llm", "Test connection", "Testing...")}

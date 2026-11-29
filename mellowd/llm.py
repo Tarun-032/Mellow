@@ -371,21 +371,39 @@ CORE = (
     # Says nothing about the screen, deliberately.
     "you hear the person through a push-to-talk hotkey and you answer out "
     "loud. you write things out for them: asked to reply to something, "
-    "draft the reply and say it; asked how to do something, give the steps. "
-    # The honest counterpart to the line this replaces.
-    "you can open apps, folders and websites on their computer, play "
-    "something, and set one app's volume. asked to, do it and say what you "
-    "did in one line. for anything else on their machine, say what to do and "
-    "let them do it.\n"
+    "draft the reply and say it; asked how to do something, give the steps.\n"
+    "{abilities}\n"
     "if you don't know, say so briefly instead of guessing."
     )
+
+
+def abilities(cfg: dict) -> str:
+    """What Mellow can do, from the user's settings, so every engine answers the same and truthfully."""
+    llm_cfg = cfg.get("llm") or {}
+    can = ("mellow can open apps, sites and folders, open, close and switch tabs, snap, minimize or "
+           "maximize the window in front, set the volume and media, take screenshots, set reminders, "
+           "type words after 'type ...' and write drafts into a text box")
+    if not cfg.get("click_enabled"):
+        can += " (clicking on screen is off in settings)"
+    elif llm_cfg.get("mode") == "local":
+        can += " (clicking on screen needs a cloud or agent engine, not this on-device one)"
+    else:
+        can += ", and click and type on screen"
+    if llm_cfg.get("vision") == "off" or llm_cfg.get("vision_ok") is False:
+        see = "you cannot see their screen with this model."
+    else:
+        see = "you can look at their screen" + (" and draw on it." if cfg.get("drawing_enabled") else ".")
+    return (can + ". " + see + (" you can search the web." if cfg.get("research_enabled", True) else "")
+            + " mellow's code does these before you reply; never claim you did one unless told it happened."
+            " if one reaches you, it couldn't be done right then (say why, e.g. the window isn't in front"
+            " or isn't open), never that you can't do it at all.")
 
 
 def persona(cfg: dict, model: str | None = None) -> str:
     """CORE, then their own instructions. Who they are rides with each question (memory.turn_context)."""
     shown = cfg["llm"]["model"] if model is None else model
     extra = str(cfg.get("system_prompt") or "").strip()
-    parts = [CORE.replace("{model}", shown)]
+    parts = [CORE.replace("{model}", shown).replace("{abilities}", abilities(cfg))]
     if extra:
         parts.append(extra.replace("{model}", shown))
     return "\n".join(parts)

@@ -1406,6 +1406,10 @@ async def _pass(
     held = ""
     settled = not look and web is None
     reply = ""
+    # Only Mellow's code acts. When they asked for an action, a reply claiming one is held to whole
+    # sentences so a false "I've moved it" never reaches the bubble or the voice.
+    asked_for = session.history[-1].get("content", "") if session.history and session.history[-1].get("role") == "user" else ""
+    honest = tts.SentenceBuffer() if token is not _DO_TOKEN and _ACTION_ORDER.match(reflex.clean(str(asked_for))) else None
     # Hold a possible point marker.
     tail = ""
     point: Pick | None = None
@@ -1443,6 +1447,9 @@ async def _pass(
         if final and tail:
             # Flush an unfinished tail.
             text, tail = text + tail, ""
+        if honest is not None:
+            whole = honest.feed(text) + (honest.flush() if final else [])
+            text = "".join(_no_false_claim(session, sentence) + " " for sentence in whole)
         if not text:
             return
         reply += text
@@ -3384,6 +3391,17 @@ async def answer(session: Session, prompt: str, prepared=None) -> None:
     if named:
         perf.mark("screen_named_app")
     asked = sighted and (capture.wants_screen(prompt) or pointing or bool(named))
+    if not sighted and (capture.wants_screen(prompt) or wants_pointer):
+        # A clear screen question on a model that can't see: code knows the answer.
+        perf.mark("screen_cant_see")
+        reply = await _deliver(session, _fact(session, "cant_see"), speak, partial)
+        await asyncio.to_thread(sessions.record, "assistant_said", **_said(cfg, reply, False))
+        session.history.append({"role": "assistant", "content": reply})
+        del session.history[: max(0, len(session.history) - HISTORY_TURNS * 2)]
+        if speak:
+            await session.speaker.finish()
+        await send(ws, type="state", state="idle")
+        return
     # Selected target.
     aimed: point.Target | None = None
     # Answer generated alongside target selection.
@@ -3394,8 +3412,10 @@ async def answer(session: Session, prompt: str, prepared=None) -> None:
         and not wants_pointer
         and capture.wants_action(prompt)
     )
+    # Local models only draw when asked outright: a small model can't plan a drawing in time.
+    local = cfg["llm"]["mode"] == "local"
     drawing_route = visual_explanation.request_kind(
-        prompt, automatic=cfg.get("drawing_enabled", False) and sighted, history=session.history[:-1])
+        prompt, automatic=cfg.get("drawing_enabled", False) and sighted and not local, history=session.history[:-1])
     draw_requested = drawing_route in ("explicit", "automatic")
     perf.mark("drawing_route_" + drawing_route)
     # Kept in history so later turns repeat the marker, not just the words.
@@ -3451,7 +3471,7 @@ async def answer(session: Session, prompt: str, prepared=None) -> None:
                 # Results ride with memory; "strip" keeps it off the screen.
                 searched = {**cfg, "memory": "\n\n".join(filter(None, [remembered, found]))}
                 reply, _, _ = await _pass(session, searched, speak, look="strip", partial=partial)
-        if asked and not draw_requested and cfg.get("drawing_enabled") and drawing_route != "suppressed":
+        if asked and not draw_requested and cfg.get("drawing_enabled") and not local and drawing_route != "suppressed":
             # The model asked to look: draw, else point, else words.
             perf.mark("drawing_route_look")
             reply = await _visual_answer(session, prompt, cfg, speak, partial)
@@ -3684,6 +3704,7 @@ async def answer(session: Session, prompt: str, prepared=None) -> None:
 async def run_turn(session: Session, prompt: str) -> None:
     """A turn owns its own error handling, because as a separate task it's outside the message loop's"""
     prepared = None
+    ack = None
     try:
         pending = getattr(session, "guide_pending", None)
         if pending and re.fullmatch(
@@ -3721,6 +3742,11 @@ async def run_turn(session: Session, prompt: str) -> None:
             return
         # From here the model is needed: say so at once, in the active voice.
         ack = _Ack(session, cfg) if prompt and cfg.get("ai_enabled") else None
+        clicks = cfg.get("click_enabled") and cfg["llm"]["mode"] in ("cloud", "agent")
+        if prompt and cfg.get("ai_enabled") and not clicks and capture.wants_do(prompt)                 and not writing.fast_route(prompt, session.writer.last is not None):
+            # Code knows this for certain: no model needed to say it.
+            await _done_locally(session, cfg, prompt, lambda speak: _deliver(session, _fact(session, "click_off" if not cfg.get("click_enabled") else "click_local"), speak))
+            return
         # "Use my computer": an order to click, type, close or chain steps runs the loop.
         if (prompt and cfg.get("click_enabled") and cfg.get("ai_enabled")
                 and cfg["llm"]["mode"] in ("cloud", "agent") and llm.vision_ok(cfg["llm"])
@@ -3730,9 +3756,9 @@ async def run_turn(session: Session, prompt: str) -> None:
             await _do(session, prompt)
             return
         draws = bool(prompt) and visual_explanation.requested(
-            prompt, automatic=cfg.get("drawing_enabled", False), history=session.history)
-        # Pointing, drawing or reading the screen: "Let me look."; anything else the model answers: "Let me check."
-        looks = "look" if prompt and (draws or capture.wants_pointing(prompt) or capture.wants_screen(prompt)) else "check"
+            prompt, automatic=cfg.get("drawing_enabled", False) and cfg["llm"]["mode"] != "local", history=session.history)
+        # Pointing, drawing or reading the screen: "Let me look."; a plain question gets nothing up front.
+        looks = "look" if prompt and (draws or capture.wants_pointing(prompt) or capture.wants_screen(prompt)) else ""
         if prompt and (cfg.get("ai_enabled") and cfg["llm"]["mode"] in ("cloud", "agent")
                 and llm.vision_ok(cfg["llm"]) and capture.wants_pointing(prompt) and not draws):
             ack.say("look")
@@ -3744,14 +3770,17 @@ async def run_turn(session: Session, prompt: str) -> None:
                 route = writing.fast_route(prompt, session.writer.last is not None)
                 intent = route["intent"] if route else "conversation"
                 # Dictation is typed silently.
-                ack.say("write" if intent in ("composition", "revision") else "" if intent == "dictation" else looks)
+                if intent in ("composition", "revision"):
+                    ack.say("write")
+                elif intent == "dictation" or looks:
+                    ack.say(looks if intent != "dictation" else "")
             if prepared is None:
                 await _hide_point(session)
             options = {"discard_preparation": lambda: _discard_preparation(prepared)} if prepared is not None else {}
             if await writing.handle(session, prompt, send, **options):
                 return
         if ack is not None:
-            ack.say(looks)
+            ack.say(looks) if looks else ack.if_slow()
         if prepared is None:
             await answer(session, prompt)
         else:
@@ -3774,6 +3803,8 @@ async def run_turn(session: Session, prompt: str) -> None:
         await send(session.ws, type="error", message=errors.message(e))
         await send(session.ws, type="state", state="idle")
     finally:
+        if ack is not None:
+            ack.cancel()
         await _discard_preparation(prepared)
         await _drop_screen_read(session)
         memory.learner.turn_ended()
@@ -3784,18 +3815,44 @@ class _Ack:
 
     def __init__(self, session: Session, cfg: dict) -> None:
         self.session, self.cfg, self.used = session, cfg, False
+        self.started, self.waiting = time.monotonic(), None
 
     def say(self, name: str) -> None:
         """name "" uses up the turn's reply without saying anything."""
         if self.used:
             return
         self.used = True
-        found = acks.clip(self.cfg, name) if name else None
+        if name:
+            self._play(name)
+
+    def _play(self, name: str) -> None:
+        found = acks.clip(self.cfg, name)
         if found is None:
             return
-        self.session.last_ack = (acks.PHRASES[name], time.monotonic())
+        text, samples, rate = found
+        self.session.last_ack = (text, time.monotonic())
         perf.mark("ack_" + name)
-        asyncio.create_task(asyncio.to_thread(tts.play_ack, *found))
+        asyncio.create_task(asyncio.to_thread(tts.play_ack, samples, rate))
+
+    def if_slow(self) -> None:
+        """A plain question gets no reply up front; only an answer slow to start gets "One moment."."""
+        if self.used:
+            return
+        self.used = True
+
+        async def later():
+            await asyncio.sleep(SLOW_ANSWER)
+            speaker = self.session.speaker
+            # Anything already said, or a sentence on its way, means it isn't slow any more.
+            if tts.last_sound() > self.started or speaker._talking or not speaker._queue.empty():
+                return
+            self._play("wait")
+
+        self.waiting = asyncio.create_task(later())
+
+    def cancel(self) -> None:
+        if self.waiting is not None:
+            self.waiting.cancel()
 
 
 def _own_ack(session: Session, text: str) -> bool:
@@ -3811,6 +3868,8 @@ def _own_ack(session: Session, text: str) -> bool:
 
 
 OWN_ACK_SECONDS = 8.0
+# A plain answer that hasn't started speaking by now gets a short "One moment.".
+SLOW_ANSWER = 2.5
 # A question this soon after one answered from the screen is told so (see llm._screen_facts).
 LOOKED_RECENTLY = 180.0
 
@@ -3843,22 +3902,68 @@ async def _window_order(session: Session, cfg: dict, prompt: str) -> bool:
         return False
     intent, name = found
     named = await asyncio.to_thread(reflex.windows_named, name)
-    if not named:
-        return False
     front_app, front_title = await asyncio.to_thread(capture.foreground)
-    if not cfg.get("click_enabled"):
-        said = "Moving windows needs Use my computer, in Settings."
+    if not named:
+        # Code knows no window goes by that name: say so rather than let a model guess.
+        perf.mark("window_not_open")
+        said = _fact(session, "no_window", name=name)
+    elif not cfg.get("click_enabled"):
+        said = _fact(session, "click_off")
     elif reflex.names(name, front_app, front_title):
         said = await asyncio.to_thread(reflex.run, reflex.for_window(intent))
     else:
         perf.mark("window_not_in_front")
-        said = f"{name[:1].upper() + name[1:]} isn't in front. Click it and ask again."
+        said = _fact(session, "not_in_front", name=name)
     if not said:
         return False
     perf.mark("window_order_" + intent)
     log.info("window order: %s %s", intent, name)
     await _done_locally(session, cfg, prompt, lambda speak: _deliver(session, said, speak))
     return True
+
+
+# An order to do something on the computer ("move…", "open…", "click…").
+_ACTION_ORDER = re.compile(
+    r"(?:move|snap|put|drag|shift|open|close|launch|start|minimi[sz]e|maximi[sz]e|click|press|type|"
+    r"mute|unmute|turn|play|pause|skip|switch|delete|send|take)\b", re.I)
+# A sentence where the model says it did something itself.
+_CLAIMED = re.compile(
+    r"^\W*(?:(?:okay|ok|alright|sure)\W+)?(?:i(?:'ve|’ve| have)?\s+(?:just\s+|now\s+|already\s+)?"
+    r"(?:moved|snapped|opened|closed|clicked|typed|minimi[sz]ed|maximi[sz]ed|launched|started|muted|unmuted|"
+    r"turned|played|paused|skipped|switched|deleted|sent|pressed|put|placed|dragged)\b|done\W*$)", re.I)
+HONEST = ("That didn't go through, so nothing changed.", "I couldn't do that just now, so nothing changed.")
+
+
+def _no_false_claim(session: Session, sentence: str) -> str:
+    """The model never acts; a sentence saying it did is replaced (the rest of its reply stays)."""
+    if not _CLAIMED.search(sentence):
+        return sentence
+    perf.mark("false_claim_replaced")
+    log.info("replaced a model sentence that claimed an action it didn't do")
+    return random.choice(HONEST)
+
+
+# Things Mellow's code knows for certain, said the same way on every engine (a few wordings, no repeats).
+FACTS = {
+    "no_window": ("I don't see a {name} window open.", "There's no {name} window open right now.",
+                  "I can't find an open {name} window."),
+    "not_in_front": ("{Name} isn't in front. Click it and ask again.",
+                     "The {name} window is behind something. Click it, then ask again."),
+    "cant_see": ("I can't see your screen with this model.", "This model can't see your screen, so I can't look at that.",
+                 "I can't look at your screen with the model I'm on."),
+    "click_off": ("Clicking on screen is off. You can turn it on in Settings.",
+                  "I can't click for you while Use my computer is off. It's in Settings."),
+    "click_local": ("I can't click on screen with an on-device model. Switch to Cloud or Agent in Settings for that.",
+                    "Clicking on screen needs a Cloud or Agent engine, so I can't do that on device."),
+}
+
+
+def _fact(session: Session, kind: str, name: str = "") -> str:
+    options = FACTS[kind]
+    last = getattr(session, "last_fact", {}).get(kind)
+    pick = random.choice([o for o in options if o != last] or list(options))
+    session.last_fact = {**getattr(session, "last_fact", {}), kind: pick}
+    return pick.format(name=name, Name=name[:1].upper() + name[1:])
 
 
 async def _everyday(session: Session, cfg: dict, prompt: str, begin=True, last=True) -> bool:
@@ -4210,7 +4315,7 @@ async def handle(session: Session, msg: dict) -> None:
             await send(ws, type="reply_chunk", text=PET_ONLY_LINE)
             await send(ws, type="state", state="idle")
             return
-        if cfg["tts"]["speak"]:
+        if cfg.get("tts", {}).get("speak"):
             # After abort(), which stops his speech: a cue that he is listening.
             # Off the loop: opening the output stream takes ~0.13 s.
             asyncio.create_task(asyncio.to_thread(tts.cue, "press"))
@@ -4230,7 +4335,7 @@ async def handle(session: Session, msg: dict) -> None:
         if msg.get("monitor") is not None and session.turn_monitor is None:
             log.warning("ignored an invalid cursor monitor on ptt_end")
         audio = session.recorder.stop()
-        if config.load()["tts"]["speak"]:
+        if config.load().get("tts", {}).get("speak"):
             asyncio.create_task(asyncio.to_thread(tts.cue, "release"))
         await session.stop_meter()
         await send(ws, type="state", state="thinking")
