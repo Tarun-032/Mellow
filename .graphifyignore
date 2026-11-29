@@ -1,0 +1,13 @@
+# Re-include gitignored notes and local checks
+!docs/
+!checks/
+docs/.obsidian/
+
+# Launch-video renders
+brag-output/
+
+# Generated icon sizes (sources kept)
+src-tauri/icons/Square*
+src-tauri/icons/StoreLogo.png
+src-tauri/icons/32x32.png
+src-tauri/icons/128x128*.png

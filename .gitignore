@@ -27,6 +27,9 @@ dist-ssr
 # Local checks and test tools
 /checks/
 
+# Local code graph
+/graphify-out/
+
 # Private planning and design references
 /docs/
 /CLAUDE.md

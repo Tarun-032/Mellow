@@ -9,3 +9,4 @@
 *.ico binary
 *.icns binary
 *.woff2 binary
+graphify-out/graph.json merge=graphify
