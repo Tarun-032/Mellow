@@ -224,6 +224,11 @@ def _native_edit(control, base):
                   label=str(control.Name or "")[:120], error=""), control
 
 
+def _editable_value(auto, control) -> bool:
+    value = control.GetPattern(auto.PatternId.ValuePattern)
+    return bool(value) and value.IsReadOnly is False
+
+
 def _read(auto) -> tuple[Target, object]:
     user = _win()
     hwnd = user.GetForegroundWindow()
@@ -255,9 +260,12 @@ def _read(auto) -> tuple[Target, object]:
     # the repaint-tolerant stable()/landed() checks a TUI needs.
     terminal = (app.lower() in {"windowsterminal.exe", "openconsole.exe", "conhost.exe"}
                 or "terminal" in str(control.Name).lower())
-    if kind not in {"EditControl", "DocumentControl"} and not terminal:
-        return Target(**base, error=f"{NOT_TEXT}, and this is a {kind}."), None
     pattern = control.GetPattern(auto.PatternId.TextPattern)
+    # Web search boxes with suggestions (Google's own) call themselves combo boxes,
+    # but have editable text; a pick-only dropdown has neither.
+    typeable_combo = kind == "ComboBoxControl" and pattern and _editable_value(auto, control)
+    if kind not in {"EditControl", "DocumentControl"} and not terminal and not typeable_combo:
+        return Target(**base, error=f"{NOT_TEXT}, and this is a {kind}."), None
     if not pattern:
         return _native_edit(control, base)
     doc = pattern.DocumentRange
@@ -284,6 +292,11 @@ def _read(auto) -> tuple[Target, object]:
     probe = ranges[0] if len(ranges) == 1 else doc
     if probe.GetAttributeValue(auto.TextAttributeId.IsReadOnlyAttribute) is True and not terminal:
         return Target(**base, error="This field is read-only."), None
+    if typeable_combo:
+        # An empty search box reads back its placeholder ("Search") as text; its value is true.
+        value = normalized(control.GetPattern(auto.PatternId.ValuePattern).Value or "")
+        if value != text:
+            text, caret = value, min(caret or 0, len(value))
     return Target(**base, text=text, caret=caret, terminal=terminal,
                   opaque=opaque_text(text, caret), label=str(control.Name or "")[:120],
                   error=""), control
@@ -374,6 +387,7 @@ def _paste_keys(user) -> bool:
         entry.type, entry.ki.vk, entry.ki.flags = 1, vk, flags
     user.SendInput.argtypes = [W.UINT, C.POINTER(_Input), C.c_int]
     count = user.SendInput(4, keys, C.sizeof(_Input))
+    perf.mark("action_sent")
     if count != 4:
         # Release only the keys this operation may have pressed.
         user.SendInput(2, C.cast(C.byref(keys, 2 * C.sizeof(_Input)), C.POINTER(_Input)), C.sizeof(_Input))

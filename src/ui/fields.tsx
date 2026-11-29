@@ -28,6 +28,30 @@ export type Transport = {
 
 export type Capability = "llm" | "stt" | "tts";
 
+/** On-device voice engines; each keeps its own voice setting. */
+export type TtsEngine = "kitten" | "kokoro";
+
+export type TtsSettings = Transport & {
+  local_engine: TtsEngine;
+  local_voice: string;
+  kitten_voice: string;
+  voice: string;
+};
+
+/** GET /config's tts_engines entry. */
+export type TtsEngineInfo = {
+  label: string;
+  size_mb: number;
+  voice_key: "local_voice" | "kitten_voice";
+  voices: Record<string, string>;
+  downloaded: boolean;
+};
+
+export const ENGINE_HINTS: Record<TtsEngine, string> = {
+  kitten: "Natural and quick. About 29MB, once.",
+  kokoro: "Ten voices, more synthetic. About 340MB, once.",
+};
+
 /** One detected coding-agent CLI. */
 export type AgentInfo = {
   id: string;
@@ -45,7 +69,7 @@ export type AgentInfo = {
 };
 
 /** Which button is running. Only one action at a time makes sense. */
-export type Action = "save" | Capability | "voices" | "connect";
+export type Action = "save" | Capability | "voices" | "connect" | "download";
 
 export type NoticeData = { where: Action; kind: "ok" | "error"; text: string };
 

@@ -282,6 +282,10 @@ textarea {
   animation: wizard-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+.wizard-swap[data-fits="true"] {
+  overflow-y: hidden;
+}
+
 .wizard-swap::-webkit-scrollbar {
   width: 7px;
 }

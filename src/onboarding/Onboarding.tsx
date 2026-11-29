@@ -13,6 +13,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   AgentFields,
   CloudFields,
+  ENGINE_HINTS,
   Field,
   Mode,
   Notice,
@@ -21,6 +22,9 @@ import {
   type AgentSpeed,
   type Preset,
   type Transport,
+  type TtsEngine,
+  type TtsEngineInfo,
+  type TtsSettings,
 } from "../ui/fields";
 import "../pet/sprites.css";
 import "./onboarding.css";
@@ -38,6 +42,7 @@ type Screen =
   | "hearing-cloud"
   | "download"
   | "voice"
+  | "voice-local"
   | "voice-cloud"
   | "pet-only"
   | "done";
@@ -53,6 +58,8 @@ type Progress = {
   done: number;
   total: number;
   error: string;
+  /** tts only: the engine this download is for. */
+  engine?: string;
 };
 
 const IDLE_PROGRESS: Progress = { state: "idle", name: "", done: 0, total: 0, error: "" };
@@ -68,6 +75,7 @@ const STEP_OF: Record<Screen, "engine" | "hearing" | "voice" | "done" | null> = 
   "hearing-cloud": "hearing",
   download: "hearing",
   voice: "voice",
+  "voice-local": "voice",
   "voice-cloud": "voice",
   "pet-only": "done",
   done: "done",
@@ -158,6 +166,10 @@ const HEADS: Record<Screen, { title: string; sub: string }> = {
     title: "How should Mellow sound?",
     sub: "On device speaks instantly. The cloud offers more voices.",
   },
+  "voice-local": {
+    title: "Pick his voice",
+    sub: "Both run on this computer. Change it any time in Settings.",
+  },
   "voice-cloud": {
     title: "Cloud text to speech",
     sub: "Hosted voices, fetched once per sentence.",
@@ -176,12 +188,13 @@ type ConfigResponse = {
   settings: {
     llm: Transport & { vision: string; agent_speed: AgentSpeed };
     stt: Transport & { local_model: string; input_device: string | null };
-    tts: Transport & { local_voice: string; voice: string };
+    tts: TtsSettings;
     system_prompt: string;
   };
   presets: Record<"llm" | "stt" | "tts", Record<string, Preset>>;
   stt_models: Record<string, string>;
   tts_voices: Record<string, string>;
+  tts_engines: Record<string, TtsEngineInfo>;
   default_prompt: string;
 };
 
@@ -189,7 +202,7 @@ type Device = { name: string; channels: number; default: boolean };
 
 const KNOWN_SCREENS: Screen[] = [
   // Longer names first: ?screen=engine-agent must match before ?screen=engine.
-  "engine-agent", "engine-local", "engine-key", "hearing-cloud", "voice-cloud",
+  "engine-agent", "engine-local", "engine-key", "hearing-cloud", "voice-local", "voice-cloud",
   "welcome", "engine", "hearing", "download", "voice", "pet-only", "done",
 ];
 
@@ -212,7 +225,8 @@ export default function Onboarding() {
   const [config, setConfig] = useState<ConfigResponse | null>(null);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [devices, setDevices] = useState<Device[]>([]);
-  const [ttsAvailable, setTtsAvailable] = useState(false);
+  // Which on-device voice engines are already downloaded.
+  const [downloaded, setDownloaded] = useState<Record<string, boolean>>({});
 
   // The whole wizard's state. Nothing is written until the done screen.
   const [engine, setEngine] = useState<Engine>("agent");
@@ -223,7 +237,8 @@ export default function Onboarding() {
   const [hearing, setHearing] = useState<Where>("local");
   const [stt, setStt] = useState<(Transport & { local_model: string; input_device: string | null }) | null>(null);
   const [voice, setVoice] = useState<Where>("local");
-  const [tts, setTts] = useState<(Transport & { local_voice: string; voice: string }) | null>(null);
+  const [tts, setTts] = useState<TtsSettings | null>(null);
+  const ttsAvailable = !!tts && !!downloaded[tts.local_engine];
 
   const [engineTest, setEngineTest] = useState<TestState>({ state: "idle" });
   const [sttTest, setSttTest] = useState<TestState>({ state: "idle" });
@@ -245,18 +260,19 @@ export default function Onboarding() {
       request<ConfigResponse>("/config"),
       request<{ agents: AgentInfo[] }>("/agents"),
       request<{ devices: Device[] }>("/audio/devices"),
-      // Voice list is optional; don't block the wizard on it.
-      request<{ tts: boolean }>("/models/available").catch(() => ({ tts: false })),
     ])
-      .then(([cfg, agentList, audio, available]) => {
+      .then(([cfg, agentList, audio]) => {
         setConfig(cfg);
         setAgents(agentList.agents);
         setDevices(audio.devices);
-        setTtsAvailable(available.tts);
+        setDownloaded(
+          Object.fromEntries(Object.entries(cfg.tts_engines).map(([id, e]) => [id, e.downloaded])),
+        );
         setLlm(cfg.settings.llm);
         setAgentSpeed(cfg.settings.llm.agent_speed);
         setStt(cfg.settings.stt);
-        setTts(cfg.settings.tts);
+        // New users start on Kitten; Kokoro is one click away.
+        setTts({ ...cfg.settings.tts, local_engine: "kitten" });
         const installed = agentList.agents.find((a) => a.installed);
         if (installed) setAgentProvider(installed.id);
       })
@@ -444,15 +460,19 @@ export default function Onboarding() {
       case "running": return { stt: fake("running", 210), tts: fake("running", 90) };
       case "nearly": return { stt: fake("running", 600), tts: fake("running", 320) };
       case "failed": return { stt: fake("failed", 300), tts: IDLE_PROGRESS };
-      case "done": return { stt: fake("done", 640), tts: fake("done", 337, "kokoro-v1.0.onnx") };
+      case "done": return { stt: fake("done", 640), tts: fake("done", 29, "kitten-nano-en.onnx") };
       default: return null;
     }
   };
   const liveProgress = devProgress() ?? progress;
 
   useEffect(() => {
-    if (liveProgress.tts.state === "done") setTtsAvailable(true);
-  }, [liveProgress.tts.state]);
+    // The sidecar says which engine finished, so going Back and switching can't mislabel it.
+    const engine = liveProgress.tts.engine || tts?.local_engine;
+    if (liveProgress.tts.state === "done" && engine) {
+      setDownloaded((cur) => ({ ...cur, [engine]: true }));
+    }
+  }, [liveProgress.tts.state, liveProgress.tts.engine]);
 
   // ---- Derived flow state ----
 
@@ -517,13 +537,14 @@ export default function Onboarding() {
       case "hearing": return engineDetail;
       case "hearing-cloud": return "hearing";
       case "voice": return hearing === "cloud" ? "hearing-cloud" : "hearing";
+      case "voice-local":
       case "voice-cloud": return "voice";
-      case "download": return voice === "cloud" ? "voice-cloud" : "voice";
+      case "download": return voice === "cloud" ? "voice-cloud" : "voice-local";
       case "pet-only": return "engine";
       case "done":
         return needsDownload("stt") || needsDownload("tts")
           ? "download"
-          : voice === "cloud" ? "voice-cloud" : "voice";
+          : voice === "cloud" ? "voice-cloud" : "voice-local";
     }
   };
 
@@ -558,9 +579,9 @@ export default function Onboarding() {
         return;
       case "hearing-cloud": setScreen("voice"); return;
       case "voice":
-        if (voice === "cloud") setScreen("voice-cloud");
-        else setScreen("download");
+        setScreen(voice === "cloud" ? "voice-cloud" : "voice-local");
         return;
+      case "voice-local": setScreen("download"); return;
       case "voice-cloud":
         if (needsDownload("stt") || needsDownload("tts")) setScreen("download");
         else await finish();
@@ -598,6 +619,7 @@ export default function Onboarding() {
       case "hearing": return true;
       case "hearing-cloud": return true;
       case "voice": return true;
+      case "voice-local": return true;
       case "voice-cloud": return true;
       case "download": return downloadDone;
       case "pet-only": return !saving && !saveError;
@@ -721,6 +743,7 @@ export default function Onboarding() {
 
         <div
           key={screen}
+          ref={hideNeedlessScroll}
           className={
             "wizard-swap" +
             (wide ? " wizard-swap--wide" : "") +
@@ -1053,7 +1076,8 @@ export default function Onboarding() {
               const pct = p.total > 0 ? Math.min(100, Math.round((p.done / p.total) * 100)) : 0;
               // Hide useless 0-of-0 MB totals.
               const hasModelSize = p.total >= 500_000;
-              const label = which === "stt" ? "Ears, Parakeet" : "Voice, Kokoro";
+              const label =
+                which === "stt" ? "Ears, Parakeet" : `Voice, ${cfg.tts_engines[ttsS.local_engine].label}`;
               return (
                 <div className="progress" key={which}>
                   <div className="progress-head">
@@ -1140,7 +1164,7 @@ export default function Onboarding() {
             <fieldset className="choices">
               {(
                 [
-                  ["local", "On device", "Kokoro runs here. About 340MB, once."],
+                  ["local", "On device", "Runs here, no internet needed after a one-time download."],
                   ["cloud", "In the cloud", "Hosted voices. A fetch per sentence."],
                 ] as const
               ).map(([value, label, hint]) => (
@@ -1160,28 +1184,49 @@ export default function Onboarding() {
                 </label>
               ))}
             </fieldset>
-            {voice === "local" ? (
-              <>
-                <Field label="Voice">
-                  <select
-                    value={ttsS.local_voice}
-                    onChange={(event) => {
-                      patchTts({ local_voice: event.target.value });
+            <p className="field-note">The voice is picked on the next screen.</p>
+          </>
+        );
+
+      case "voice-local":
+        return (
+          <>
+            <fieldset className="choices">
+              {(Object.entries(cfg.tts_engines) as [TtsEngine, TtsEngineInfo][]).map(([id, info]) => (
+                <label className="choice" key={id}>
+                  <input
+                    type="radio"
+                    name="tts-engine"
+                    value={id}
+                    checked={ttsS.local_engine === id}
+                    onChange={() => {
+                      patchTts({ local_engine: id });
                       setTtsTest({ state: "idle" });
                     }}
-                  >
-                    {Object.entries(cfg.tts_voices).map(([value, label]) => (
-                      <option key={value} value={value}>
-                        {label}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                {testVoice()}
-              </>
-            ) : (
-              <p className="field-note">The voice is picked on the next screen.</p>
-            )}
+                  />
+                  <span className="choice-label">{info.label}</span>
+                  <span className="choice-hint">
+                    {downloaded[id] ? "Already on this computer." : ENGINE_HINTS[id]}
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+            <Field label="Voice">
+              <select
+                value={ttsS[cfg.tts_engines[ttsS.local_engine].voice_key]}
+                onChange={(event) => {
+                  patchTts({ [cfg.tts_engines[ttsS.local_engine].voice_key]: event.target.value });
+                  setTtsTest({ state: "idle" });
+                }}
+              >
+                {Object.entries(cfg.tts_engines[ttsS.local_engine].voices).map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            {testVoice()}
           </>
         );
 
@@ -1293,6 +1338,23 @@ export default function Onboarding() {
       </>
     );
   }
+}
+
+/** No scrollbar when all that overflows is the box's own 8px bottom padding. */
+function hideNeedlessScroll(box: HTMLDivElement | null) {
+  if (!box) return;
+  const fit = () => {
+    box.dataset.fits = String(box.scrollHeight - box.clientHeight <= 8);
+  };
+  const resized = new ResizeObserver(fit);
+  resized.observe(box);
+  const changed = new MutationObserver(fit);
+  changed.observe(box, { childList: true, subtree: true });
+  fit();
+  return () => {
+    resized.disconnect();
+    changed.disconnect();
+  };
 }
 
 function mb(bytes: number): string {

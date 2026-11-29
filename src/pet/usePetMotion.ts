@@ -153,6 +153,11 @@ function overScrollingBubble(
   return inBox(ref, cursor);
 }
 
+/** A press that barely moved and was short is a click, not a drag. */
+export function isClick(dx: number, dy: number, ms: number) {
+  return Math.hypot(dx, dy) < 5 && ms < 400;
+}
+
 const initialPosition = () => ({
   x: Math.max(0, window.innerWidth - CELL - MARGIN_X),
   y: Math.max(0, window.innerHeight - CELL - MARGIN_Y),
@@ -162,7 +167,12 @@ export function usePetMotion(
   canPlay: boolean,
   onWake: () => void,
   wakeOnHover = false,
+  onClick?: () => void,
 ) {
+  // Latest click handler without re-creating pointer callbacks.
+  const clickRef = useRef(onClick);
+  clickRef.current = onClick;
+  const pressRef = useRef({ x: 0, y: 0, at: 0 });
   const rootRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const eyesRef = useRef<HTMLDivElement>(null);
@@ -568,6 +578,7 @@ export function usePetMotion(
       m.dragVx = 0;
       m.dragSign = 0;
       m.shakeTurns = [];
+      pressRef.current = { x: event.clientX, y: event.clientY, at: m.dragAt };
       setHitTest.current(true);
       onWake();
     },
@@ -616,6 +627,15 @@ export function usePetMotion(
       m.dragging = false;
       if (event.currentTarget.hasPointerCapture(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+      const press = pressRef.current;
+      if (
+        clickRef.current &&
+        event.type === "pointerup" &&
+        isClick(event.clientX - press.x, event.clientY - press.y, performance.now() - press.at)
+      ) {
+        clickRef.current();
+        return;
       }
       // Drop into an edge to go quiet; no squash-land.
       const side = edgeAt(m.x.target, window.innerWidth);

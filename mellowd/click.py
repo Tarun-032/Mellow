@@ -6,7 +6,7 @@ import os
 import re
 import time
 
-from mellowd import capture, guide
+from mellowd import capture, guide, perf
 from mellowd.writing_input import _Input
 
 # Labels that change or send something: these wait for a spoken yes.
@@ -162,6 +162,7 @@ def press(target, hwnd: int, double: bool = False, wheel: int = 0) -> bool:
             return False
         for _ in range(2 if double and not wheel else 1):
             sent = user.SendInput(len(events), events, C.sizeof(_Input))
+            perf.mark("action_sent")
             if sent == 1 and not wheel:
                 # Never leave the button held down.
                 user.SendInput(1, C.cast(C.byref(events, C.sizeof(_Input)), C.POINTER(_Input)), C.sizeof(_Input))
@@ -175,8 +176,19 @@ def press(target, hwnd: int, double: bool = False, wheel: int = 0) -> bool:
 
 # The only keys Mellow presses. Enter can send or run something: callers ask first.
 _VK = {"ctrl": 0x11, "enter": 0x0D, "escape": 0x1B, "end": 0x23, "a": 0x41, "c": 0x43,
-       "s": 0x53, "t": 0x54, "v": 0x56, "w": 0x57, "z": 0x5A}
-KEYS = ("enter", "escape", "ctrl+s", "ctrl+t", "ctrl+w", "ctrl+a", "ctrl+c", "ctrl+v", "ctrl+z", "ctrl+end")
+       "s": 0x53, "t": 0x54, "v": 0x56, "w": 0x57, "z": 0x5A,
+       # Reflex keys (mellowd/reflex.py).
+       "shift": 0x10, "tab": 0x09, "n": 0x4E, "win": 0x5B, "left": 0x25, "right": 0x27, "prtsc": 0x2C,
+       "volume_up": 0xAF, "volume_down": 0xAE, "play_pause": 0xB3, "next_track": 0xB0, "prev_track": 0xB1}
+KEYS = ("enter", "escape", "ctrl+s", "ctrl+t", "ctrl+w", "ctrl+a", "ctrl+c", "ctrl+v", "ctrl+z", "ctrl+end",
+        "ctrl+n", "ctrl+tab", "ctrl+shift+tab", "win+left", "win+right", "win+prtsc",
+        "volume_up", "volume_down", "play_pause", "next_track", "prev_track")
+
+
+def window_alive(hwnd: int) -> bool:
+    """Is the window still open and showing? A clicked Close takes it away."""
+    user = C.windll.user32
+    return bool(hwnd) and bool(user.IsWindow(hwnd)) and bool(user.IsWindowVisible(hwnd))
 
 
 def in_front(hwnd: int) -> bool:
@@ -209,6 +221,7 @@ def keys(combo: str, hwnd: int) -> bool:
     for event, (code, flag) in zip(events, strokes):
         event.type, event.ki.vk, event.ki.flags = 1, code, flag
     sent = user.SendInput(len(events), events, C.sizeof(_Input))
+    perf.mark("action_sent")
     if sent != len(events):
         # Release whatever went down.
         ups = (_Input * len(codes))()

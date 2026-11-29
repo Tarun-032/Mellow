@@ -7,7 +7,7 @@ mod sidecar;
 
 #[cfg(desktop)]
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem},
     tray::TrayIconBuilder,
     Emitter, Listener, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
     WebviewWindowBuilder,
@@ -57,6 +57,46 @@ pub(crate) fn restore_topmost(window: &tauri::WebviewWindow) {
 pub(crate) fn restore_topmost(window: &tauri::WebviewWindow) {
     let _ = window.set_always_on_top(true);
 }
+
+/// The app that was in front before the pet borrowed focus (0 = none).
+#[cfg(all(desktop, windows))]
+static FOCUS_FROM: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(all(desktop, windows))]
+#[link(name = "user32")]
+extern "system" {
+    fn GetForegroundWindow() -> isize;
+    fn SetForegroundWindow(hwnd: isize) -> i32;
+}
+
+/// Remember the app in front before the pet takes focus.
+#[cfg(all(desktop, windows))]
+fn remember_foreground(pet: &tauri::WebviewWindow) {
+    let Ok(own) = pet.hwnd() else { return };
+    // Safe: reads the current foreground HWND.
+    let front = unsafe { GetForegroundWindow() };
+    if front != 0 && front != own.0 as isize {
+        FOCUS_FROM.store(front, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Hand focus back to that app, unless the user already moved on.
+#[cfg(all(desktop, windows))]
+fn return_foreground(pet: &tauri::WebviewWindow) {
+    let prev = FOCUS_FROM.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let Ok(own) = pet.hwnd() else { return };
+    // Safe: plain Win32 calls; we hold the foreground, so the switch is allowed.
+    unsafe {
+        if prev != 0 && GetForegroundWindow() == own.0 as isize {
+            let _ = SetForegroundWindow(prev);
+        }
+    }
+}
+
+#[cfg(all(desktop, not(windows)))]
+fn remember_foreground(_pet: &tauri::WebviewWindow) {}
+#[cfg(all(desktop, not(windows)))]
+fn return_foreground(_pet: &tauri::WebviewWindow) {}
 
 /// Show ink directly below the pet without first promoting it above the pet.
 /// Visible ink stays in place during clean captures and readiness receipts.
@@ -156,7 +196,7 @@ const PET_RELEASED: &str = "pet-released";
 #[cfg(desktop)]
 const PTT: &str = "ptt";
 
-/// Frontend -> Rust: pet right-click. Payload `{ speak, quiet }` labels menu items.
+/// Frontend -> Rust: pet right-click. Payload `{ speak, quiet, meeting, typing }` labels menu items.
 #[cfg(desktop)]
 const PET_MENU: &str = "pet-menu";
 
@@ -175,6 +215,10 @@ const OPEN_PANEL: &str = "open-panel";
 /// Rust -> frontend: tuck/untuck the pet; frontend owns placement.
 #[cfg(desktop)]
 const PET_QUIET: &str = "pet-quiet";
+
+/// Rust -> frontend: toggle Type to Mellow (left-click opens a prompt box).
+#[cfg(desktop)]
+const PET_TYPING: &str = "pet-typing";
 
 /// Frontend -> Rust: lend focus while a panel needs typing (`{ focus }`).
 #[cfg(desktop)]
@@ -588,7 +632,7 @@ fn complete_onboarding(app: tauri::AppHandle) -> Result<(), String> {
 
 /// Native pet context menu (DOM would fall through click-through pixels).
 #[cfg(desktop)]
-fn popup_pet_menu(handle: &tauri::AppHandle, speak: bool, quiet: bool, recording: bool) {
+fn popup_pet_menu(handle: &tauri::AppHandle, speak: bool, quiet: bool, recording: bool, typing: bool) {
     let app = handle.clone();
     let _ = handle.run_on_main_thread(move || {
         let Some(win) = app.get_webview_window("pet") else {
@@ -614,6 +658,15 @@ fn popup_pet_menu(handle: &tauri::AppHandle, speak: bool, quiet: bool, recording
                 MenuItem::with_id(&app, "pet_new_chat", "New conversation", true, None::<&str>)?;
             let meeting =
                 MenuItem::with_id(&app, "pet_meeting", if recording { "Meeting controls…" } else { "Transcribe meeting…" }, true, None::<&str>)?;
+            // Left-click opens a prompt box instead of only waking him.
+            let typing_item = CheckMenuItem::with_id(
+                &app,
+                "pet_typing",
+                "Type to Mellow",
+                !recording,
+                typing,
+                None::<&str>,
+            )?;
             // Quiet = tuck at edge; Hide = remove the window.
             let quiet_item = MenuItem::with_id(
                 &app,
@@ -631,6 +684,7 @@ fn popup_pet_menu(handle: &tauri::AppHandle, speak: bool, quiet: bool, recording
                     &reminders,
                     &meeting,
                     &new_chat,
+                    &typing_item,
                     &settings,
                     &mute,
                     &quiet_item,
@@ -806,7 +860,7 @@ pub fn run() {
                             .unwrap_or(fallback)
                     };
                     // Malformed: assume not quiet.
-                    popup_pet_menu(&handle, flag("speak", true), flag("quiet", false), flag("meeting", false));
+                    popup_pet_menu(&handle, flag("speak", true), flag("quiet", false), flag("meeting", false), flag("typing", false));
                 });
 
                 let focus_handle = _app.handle().clone();
@@ -820,10 +874,14 @@ pub fn run() {
                     let app = focus_handle.clone();
                     let _ = focus_handle.run_on_main_thread(move || {
                         if let Some(win) = app.get_webview_window("pet") {
+                            if wants {
+                                remember_foreground(&win);
+                            }
                             let _ = win.set_focusable(wants);
                             if wants {
                                 let _ = win.set_focus();
                             } else {
+                                return_foreground(&win);
                                 restore_topmost(&win);
                             }
                         }
@@ -850,6 +908,9 @@ pub fn run() {
                     }
                     "pet_quiet" => {
                         let _ = app.emit(PET_QUIET, ());
+                    }
+                    "pet_typing" => {
+                        let _ = app.emit(PET_TYPING, ());
                     }
                     "pet_hide" => {
                         if let Ok(mut capture) = app.state::<std::sync::Mutex<CaptureState>>().lock() {

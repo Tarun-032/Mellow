@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, emitTo, listen } from "@tauri-apps/api/event";
-import { PomodoroPanel, ReminderPanel } from "./Panels";
+import { PomodoroPanel, PromptPanel, ReminderPanel } from "./Panels";
 import { ResearchTray } from "./ResearchTray";
 import { MeetingPanel } from "../meetings/MeetingPanel";
 import { clock as meetingClock, useMeeting, viewMeeting } from "../meetings/useMeeting";
@@ -42,7 +42,10 @@ const MEETING_LABEL: Record<string, string> = {
 };
 
 /** Open panel. */
-type Panel = "pomodoro" | "reminders" | "meeting" | null;
+type Panel = "pomodoro" | "reminders" | "meeting" | "prompt" | null;
+
+/** Type to Mellow survives restarts. */
+const TYPE_MODE_KEY = "mellow.typeMode";
 
 /** Nap state. */
 type Nap = "awake" | "yawn" | "sleeping";
@@ -99,6 +102,7 @@ export default function Pet() {
     timer: asked,
     send,
     clear,
+    dictation,
     dismissDialogue,
     dismissReminder,
     research,
@@ -120,6 +124,12 @@ export default function Pet() {
   const [nap, setNap] = useState<Nap>("awake");
   const [hidden, setHidden] = useState(false);
   const [panel, setPanel] = useState<Panel>(null);
+  // Type to Mellow: a left-click opens the prompt box.
+  const [typeMode, setTypeMode] = useState(() => localStorage.getItem(TYPE_MODE_KEY) === "1");
+  useEffect(() => {
+    localStorage.setItem(TYPE_MODE_KEY, typeMode ? "1" : "0");
+    if (!typeMode) setPanel((open) => (open === "prompt" ? null : open));
+  }, [typeMode]);
   // Show only blocked drafts.
   const writingPanel = writing && writing.status === "blocked" ? writing : null;
   // Local pomodoro alert.
@@ -252,10 +262,28 @@ export default function Pet() {
     };
   }, []);
 
+  useEffect(() => {
+    const stop = listen("pet-typing", () => setTypeMode((on) => !on));
+    return () => {
+      stop.then((off) => off()).catch(() => {});
+    };
+  }, []);
+
+  // Click (not drag) in Type to Mellow: open or close the prompt box.
+  const onPetClick = () => {
+    if (!typeMode || meetingActive || writingPanel) return;
+    if (panel === "prompt") return setPanel(null);
+    if (panel) return;
+    motion.setQuiet(null);
+    clear();
+    setPanel("prompt");
+  };
+
   const motion = usePetMotion(
     !meetingActive && state === "idle" && pose === "awake" && !alert,
     wake,
     pose === "sleeping",
+    onPetClick,
   );
   // Quiet edge state.
   const { quiet, setQuiet, toggleQuiet } = motion;
@@ -455,9 +483,9 @@ export default function Pet() {
       event.preventDefault();
       wake();
       // Sync menu labels.
-      emit("pet-menu", { speak, quiet: quiet !== null, meeting: meetingActive }).catch(() => {});
+      emit("pet-menu", { speak, quiet: quiet !== null, meeting: meetingActive, typing: typeMode }).catch(() => {});
     },
-    [speak, wake, quiet, meetingActive],
+    [speak, wake, quiet, meetingActive, typeMode],
   );
 
   useEffect(() => {
@@ -475,6 +503,17 @@ export default function Pet() {
       stop.then((off) => off()).catch(() => {});
     };
   }, [send, speak]);
+
+  // Typed request: close the box first so focus goes back to the app in front,
+  // then run it like a spoken one.
+  const submitTyped = useCallback(
+    (text: string) => {
+      setPanel(null);
+      wake();
+      window.setTimeout(() => send({ type: "text", text }), 150);
+    },
+    [send, wake],
+  );
 
   // Start a new conversation.
   useEffect(() => {
@@ -623,7 +662,8 @@ export default function Pet() {
             {Array.from({ length: 8 }, (_, dot) => <i key={dot} />)}
           </div>
         )}
-        {!meetingActive && connected && state === "listening" && !quiet && pose === "awake" && (
+        {/* Voice only: the Type to Mellow box shows its own mic state. */}
+        {!meetingActive && connected && state === "listening" && !quiet && pose === "awake" && panel !== "prompt" && (
           <div className="mic-meter" role="status" aria-label="Listening">
             {MIC_BARS.map((weight, index) => (
               <i
@@ -697,6 +737,8 @@ export default function Pet() {
           <div className="panel-anchor" ref={motion.panelRef}>
             {panel === "meeting" ? (
               <MeetingPanel status={meeting.status} connectionError={meeting.error} refresh={meeting.refresh} alert={alert} onDismissAlert={dismiss} onClose={() => setPanel(null)} onView={viewMeetings} />
+            ) : panel === "prompt" ? (
+              <PromptPanel onSend={submitTyped} onClose={() => setPanel(null)} onType={wake} send={send} state={state} dictation={dictation} />
             ) : panel === "pomodoro" ? (
               <PomodoroPanel timer={timer} onClose={() => setPanel(null)} />
             ) : (

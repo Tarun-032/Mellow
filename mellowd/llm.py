@@ -604,8 +604,21 @@ def _screen_rule(cfg: dict) -> str:
     if cfg.get("screen") == "failed":
         return REMINDER_NOSHOT
     if cfg.get("vision_ok", True):
-        return REMINDER_LOOK
+        return REMINDER_LOOK + _screen_facts(cfg)
     return REMINDER_NOLOOK
+
+
+def _screen_facts(cfg: dict) -> str:
+    """Two facts for deciding to look: the app in front, and whether the last answer looked."""
+    facts = ""
+    front = re.sub(r"[^a-z0-9 ]", "", str(cfg.get("front_app") or "").lower())[:40]
+    if front:
+        facts += (f" The window in front of the user right now is {front}; a question about the parts"
+                  " of an app (a sidebar, a button, a menu) most likely means what is on their screen.")
+    if cfg.get("looked_last"):
+        facts += (" Their previous question was answered by looking at their screen, so a follow-up"
+                  " about it most likely needs another look.")
+    return facts
 
 
 def _anchored(cfg: dict, messages: list[dict]) -> list[dict]:

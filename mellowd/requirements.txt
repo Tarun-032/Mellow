@@ -20,6 +20,13 @@ requests==2.33.0  # faster-whisper 1.2.0 imports it but doesn't declare it
 # Deps are espeakng-loader / numpy / onnxruntime / phonemizer-fork — no torch.
 # espeakng-loader bundles the espeak-ng binaries so users install nothing.
 kokoro-onnx==0.5.0
+# KittenTTS 2 Nano's text front end (mellowd/kitten.py), exactly as it was trained: misaki's
+# lexicon + spaCy tagging. misaki WITHOUT its [en] extra, which pulls spacy-curated-transformers
+# and so torch. The spaCy model is pinned here so misaki never pip-installs it at runtime.
+misaki==0.9.4
+spacy==3.8.18
+num2words==0.5.14
+en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl#sha256=1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85
 
 # step 6 — screen
 # mss

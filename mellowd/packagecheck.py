@@ -94,6 +94,17 @@ def run() -> None:
     checks["faster_whisper"] = faster_whisper.__version__
     checks["kokoro_onnx"] = getattr(kokoro_onnx, "__version__", "present")
 
+    # Kitten's text front end: misaki + spaCy's model must load offline, without misaki's pip fallback.
+    import spacy
+    from misaki import en
+    from mellowd.kitten_norm import normalize
+
+    spacy.load("en_core_web_sm", enable=["tok2vec", "tagger"])
+    phonemes, _ = en.G2P(trf=False, british=False, fallback=None, unk="")(normalize("Ready at 3:45 PM."))
+    if not phonemes:
+        raise RuntimeError("the packaged Kitten text front end produced no phonemes")
+    checks["kitten_frontend"] = phonemes
+
     # The release's hard size/security boundary
     if importlib.util.find_spec("torch") is not None:
         raise RuntimeError("torch is present in the sidecar package")

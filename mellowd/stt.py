@@ -43,6 +43,7 @@ OPEN_RETRY_DELAY = 0.5
 
 # Pre-roll audio.
 PREROLL_SECONDS = 0.5
+ECHO_TAIL = 0.15  # after Mellow's speaker stops, the room still carries his voice this long
 
 # Parakeet window.
 MAX_SECONDS = 25.0
@@ -595,8 +596,9 @@ class Recorder:
         with self._lock:
             cancelled.set()
 
-    def start(self, cancelled: threading.Event | None = None) -> None:
-        """Arm. The take begins PREROLL_SECONDS *before* this call."""
+    def start(self, cancelled: threading.Event | None = None, quiet_since: float = 0.0) -> None:
+        """Arm. The take begins PREROLL_SECONDS *before* this call, but never before
+        `quiet_since` (time.monotonic() when Mellow's own speaker went quiet)."""
         if cancelled is not None and cancelled.is_set():
             return
         self.open()
@@ -604,7 +606,14 @@ class Recorder:
             # A release can arrive while Windows is still opening the device.
             if cancelled is not None and cancelled.is_set():
                 return
-            self._frames = list(self._ring)
+            frames = list(self._ring)
+            if quiet_since:
+                # Older pre-roll blocks hold his voice (plus a little room echo); drop them.
+                keep = int((time.monotonic() - quiet_since - ECHO_TAIL) * self._rate)
+                held = sum(len(f) for f in frames)
+                while frames and held > max(keep, 0):
+                    held -= len(frames.pop(0))
+            self._frames = frames
             self._live_peak = 0.0
             self._armed = True
 
@@ -653,7 +662,28 @@ class Recorder:
 
 def transcribe(audio: np.ndarray, cfg: dict | None = None) -> str:
     with _inference_lock:
-        return _transcribe(audio, cfg)
+        return _transcribe(trim_quiet(audio), cfg)
+
+
+TRIM_FROM = 1.5  # shorter takes have little quiet to gain
+
+
+def trim_quiet(audio: np.ndarray) -> np.ndarray:
+    """Cut the quiet before the first and after the last speech: recognition time grows with
+    the take. Words in the middle are never touched; with no speech found, nothing changes."""
+    if audio.size < SAMPLE_RATE * TRIM_FROM:
+        return audio
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    options = VadOptions(min_speech_duration_ms=120, speech_pad_ms=300)
+    regions = get_speech_timestamps(audio, options)
+    peak, _ = levels(audio)
+    if not regions and 0 < peak < TARGET_PEAK:
+        # A quiet voice can slip under the detector until it is brought up, as for meetings.
+        regions = get_speech_timestamps(audio * min(2.0, TARGET_PEAK / peak), options)
+    if not regions:
+        return audio
+    return audio[regions[0]["start"]:regions[-1]["end"]]
 
 
 def transcribe_meeting(audio: np.ndarray, cfg: dict | None = None) -> str:

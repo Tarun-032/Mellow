@@ -1,8 +1,10 @@
-"""Text to speech with Kokoro-82M. kokoro-onnx runs on ONNX Runtime"""
+"""Text to speech on device with KittenTTS 2 Nano or Kokoro-82M, both on ONNX Runtime, or a hosted voice."""
 
 import asyncio
 import logging
 import re
+import threading
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Awaitable, Callable
@@ -12,11 +14,11 @@ import httpx
 import numpy as np
 import sounddevice as sd
 
-from mellowd import config, errors, models, perf, wav
+from mellowd import config, errors, kitten, models, perf, wav
 
 log = logging.getLogger("mellowd.tts")
 
-# What Kokoro emits. A hosted voice may use any rate
+# What Kokoro and Kitten emit. A hosted voice may use any rate
 SAMPLE_RATE = 24_000
 MAX_CHARS = 180  # force a sentence break past this so speech can start
 
@@ -34,37 +36,59 @@ ELEVEN_SPEED = (0.7, 1.2)
 # wav, not the default mp3, for the same reason as _cloud_synth
 ELEVEN_FORMAT = "wav_24000"
 
-_kokoro = None
+# The files each on-device engine needs, in models.URLS.
+ENGINE_FILES = {
+    "kokoro": ("kokoro-v1.0.onnx", "voices-v1.0.bin"),
+    "kitten": tuple(kitten.FILES.values()),
+}
+_engines: dict = {}
+_load_lock = threading.Lock()
 
 
-def local_available() -> bool:
-    """True only when both files needed for an offline voice are complete."""
-    return models.available("kokoro-v1.0.onnx") and models.available("voices-v1.0.bin")
+def available(engine: str) -> bool:
+    """True only when every file an engine needs is complete."""
+    return all(models.available(name) for name in ENGINE_FILES[engine])
+
+
+def local_available(cfg: dict | None = None) -> bool:
+    """The chosen on-device engine is downloaded."""
+    return available((cfg or config.load())["tts"]["local_engine"])
+
+
+def _open(engine: str, progress):
+    paths = [models.ensure(name, progress) for name in ENGINE_FILES[engine]]
+    if engine == "kitten":
+        return kitten.Kitten(dict(zip(kitten.FILES, paths)))
+    from kokoro_onnx import Kokoro
+
+    return Kokoro(str(paths[0]), str(paths[1]))
+
+
+def _create(engine: str, k, text: str, section: dict, speed: float):
+    if engine == "kitten":
+        return k.create(text, voice=section["kitten_voice"], speed=speed)
+    return k.create(text, voice=section["local_voice"], speed=speed, lang="en-us")
 
 
 def load(progress=None, cfg: dict | None = None):
-    """Load once and keep warm."""
-    global _kokoro
-    if _kokoro is not None:
-        return _kokoro
-
-    from kokoro_onnx import Kokoro
-
-    onnx = models.ensure("kokoro-v1.0.onnx", progress)
-    voices = models.ensure("voices-v1.0.bin", progress)
-    k = Kokoro(str(onnx), str(voices))
-
-    # Constructing the model proves nothing — the step 3 CUDA bug hid behind exactly this.
+    """Download if needed, load once per engine and keep warm."""
     cfg = cfg or config.load()
-    samples, rate = k.create(
-        "ready", voice=cfg["tts"]["local_voice"], speed=1.0, lang="en-us"
-    )
-    if samples is None or len(samples) == 0:
-        raise RuntimeError("kokoro loaded but produced no audio")
-
-    _kokoro = k
-    log.info("kokoro ready, voice=%s, %dHz", cfg["tts"]["local_voice"], rate)
-    return _kokoro
+    engine = cfg["tts"]["local_engine"]
+    # Checked before the lock too, so speech never waits behind another engine's download.
+    # The files must still be there, or a deleted model would "download" instantly and stay missing.
+    if engine in _engines and available(engine):
+        return _engines[engine]
+    with _load_lock:
+        if engine in _engines and available(engine):
+            return _engines[engine]
+        k = _open(engine, progress)
+        # Constructing the model proves nothing — the step 3 CUDA bug hid behind exactly this.
+        samples, rate = _create(engine, k, "ready", cfg["tts"], 1.0)
+        if samples is None or len(samples) == 0:
+            raise RuntimeError(f"{engine} loaded but produced no audio")
+        _engines[engine] = k
+    log.info("%s ready, %s, %dHz", engine, backend(cfg), rate)
+    return k
 
 
 _MARKDOWN = re.compile(r"[*_`#>|]+")
@@ -254,21 +278,13 @@ def voices(cfg: dict | None = None) -> list[dict]:
     ]
 
 
-def _kokoro_synth(text: str, section: dict) -> tuple[np.ndarray, int]:
-    return load().create(
-        text,
-        voice=section["local_voice"],
-        speed=section["speech_speed"],
-        lang="en-us",
-    )
-
-
 @perf.timed("speech_synthesis")
 def synth(text: str, cfg: dict | None = None) -> tuple[np.ndarray, int]:
     """Blocking."""
-    section = (cfg or config.load())["tts"]
+    cfg = cfg or config.load()
+    section = cfg["tts"]
     if section["mode"] != "cloud":
-        return _kokoro_synth(text, section)
+        return _create(section["local_engine"], load(cfg=cfg), text, section, section["speech_speed"])
     if section["provider"] == "elevenlabs":
         return _elevenlabs_synth(text, section)
     return _cloud_synth(text, section)
@@ -279,7 +295,8 @@ def backend(cfg: dict | None = None) -> str:
     section = (cfg or config.load())["tts"]
     if section["mode"] == "cloud":
         return f"{section['provider']}/{section['model']}"
-    return f"kokoro/{section['local_voice']}"
+    engine = section["local_engine"]
+    return f"{engine}/{section[config.TTS_ENGINES[engine][2]]}"
 
 
 # How many synthesised sentences may sit ahead of the one being played.
@@ -301,15 +318,21 @@ class Speaker:
         self._queue: asyncio.Queue[str | _Beat | None] = asyncio.Queue()
         self._task: asyncio.Task | None = None
         self._talking = False
+        self._opening = False
 
     def begin(self) -> None:
         self._queue = asyncio.Queue()
         self._talking = False
+        self._opening = True
         self._task = asyncio.create_task(self._run())
 
     async def speak(self, text: str) -> None:
         if text := clean_for_speech(text):
-            await self._queue.put(text)
+            # A long first sentence starts at its first comma: synthesis time grows with length.
+            pieces = _first_clause(text) if self._opening else [text]
+            self._opening = False
+            for piece in pieces:
+                await self._queue.put(piece)
 
     async def speak_beat(self, text: str, before: Callable[[], Awaitable[bool]]) -> None:
         """Prebuffer speech, but verify/move its pointer only at playback time.
@@ -320,6 +343,7 @@ class Speaker:
         the sequence without playing this clip or any prefetched later one.
         """
         if text := clean_for_speech(text):
+            self._opening = False
             for index, chunk in enumerate(_beat_chunks(text)):
                 await self._queue.put(_Beat(chunk, before) if index == 0 else chunk)
 
@@ -338,6 +362,10 @@ class Speaker:
 
     async def stop(self) -> None:
         """Barge-in. Cuts off playback immediately."""
+        if not _ack_idle.is_set():
+            # A quick reply plays outside the queue; it stops with everything else.
+            sd.stop()
+            heard()
         if self._task is None or self._task.done():
             if self._task is not None:
                 # An explicit interruption discards a completed failure, but
@@ -349,6 +377,7 @@ class Speaker:
             return
         # sd.stop() FIRST
         sd.stop()
+        heard()
         self._task.cancel()
         with suppress(asyncio.CancelledError):
             await self._task
@@ -410,5 +439,54 @@ class Speaker:
 
     @staticmethod
     def _submit(samples, rate):
+        # The answer never talks over a quick reply that is still playing.
+        _ack_idle.wait(ACK_WAIT)
         perf.mark("first_audio_submitted")
+        perf.mark("first_sound")
+        try:
+            sd.play(samples, rate, blocking=True)
+        finally:
+            heard()
+
+
+ACK_WAIT = 2.0  # longest an answer waits behind a quick reply
+_ack_idle = threading.Event()
+_ack_idle.set()
+_last_sound = 0.0  # time.monotonic() when Mellow's speaker last went quiet
+
+
+def heard() -> None:
+    """Mellow's own sound ends now (played out or cut off)."""
+    global _last_sound
+    _last_sound = time.monotonic()
+
+
+def last_sound() -> float:
+    return _last_sound
+
+
+def _tone(start_hz: float, end_hz: float, seconds: float = 0.045, level: float = 0.12):
+    """A short soft sweep with smooth edges: a cue, not a word."""
+    n = int(SAMPLE_RATE * seconds)
+    phase = 2 * np.pi * np.cumsum(np.linspace(start_hz, end_hz, n)) / SAMPLE_RATE
+    return (np.sin(phase) * np.hanning(n) * level).astype(np.float32)
+
+
+# Press rises, release falls; the same in every voice.
+CUES = {"press": _tone(660, 990), "release": _tone(880, 590)}
+
+
+def cue(name: str) -> None:
+    """Non-blocking. Only the press cue may play while the mic is live; it never reaches a transcript."""
+    sd.play(CUES[name], SAMPLE_RATE)
+
+
+def play_ack(samples, rate) -> None:
+    """A quick reply, outside the sentence queue. Blocking; run it in a thread."""
+    _ack_idle.clear()
+    perf.mark("first_sound")
+    try:
         sd.play(samples, rate, blocking=True)
+    finally:
+        heard()
+        _ack_idle.set()

@@ -8,7 +8,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 
-from mellowd import point
+from mellowd import perf, point
 
 log = logging.getLogger(__name__)
 
@@ -672,6 +672,66 @@ def youtube_top(query: str) -> str | None:
         return None
 
 
+def _front() -> tuple[int, str]:
+    import ctypes as C
+
+    user = C.windll.user32
+    hwnd = user.GetForegroundWindow()
+    n = user.GetWindowTextLengthW(hwnd)
+    buf = C.create_unicode_buffer(n + 1)
+    user.GetWindowTextW(hwnd, buf, n + 1)
+    return hwnd, buf.value
+
+
+def _raise(label: str) -> None:
+    """Bring the first visible window whose title names `label` forward."""
+    import ctypes as C
+    import ctypes.wintypes as W
+
+    user, wanted, found = C.windll.user32, label.lower(), []
+
+    def each(hwnd, _):
+        if user.IsWindowVisible(hwnd):
+            n = user.GetWindowTextLengthW(hwnd)
+            buf = C.create_unicode_buffer(n + 1)
+            user.GetWindowTextW(hwnd, buf, n + 1)
+            if wanted and wanted in buf.value.lower():
+                found.append(hwnd)
+                return False
+        return True
+
+    # capture.py declares EnumWindows' callback type; ctypes takes only that one.
+    declared = user.EnumWindows.argtypes
+    proc = declared[0] if declared else C.WINFUNCTYPE(C.c_bool, W.HWND, W.LPARAM)
+    user.EnumWindows(proc(each), 0)
+    if found:
+        user.SetForegroundWindow(found[0])
+
+
+def landed(before: tuple[int, str], label: str, cap: float = 3.0) -> bool:
+    """Wait for what was just opened to reach the front, instead of a fixed sleep.
+
+    Done when the window in front, or its title (a new tab), changes, plus a
+    short settle. Brings it forward once if it's slow. False after `cap`.
+    """
+    start, nudged = time.monotonic(), False
+    while time.monotonic() - start < cap:
+        if _front() != before:
+            time.sleep(0.18)
+            log.info("act: %s in front after %.2fs", label, time.monotonic() - start)
+            return True
+        if not nudged and time.monotonic() - start > 0.6:
+            nudged = True
+            try:
+                _raise(label)
+            except Exception:
+                # A nudge is a nicety; it must never end the turn.
+                log.exception("act: could not bring %s forward", label)
+        time.sleep(0.09)
+    log.info("act: %s did not come to the front within %.1fs", label, cap)
+    return False
+
+
 def _launch(*argv: str) -> None:
     """Start something, detached, with no shell anywhere in the path."""
     subprocess.Popen(
@@ -681,9 +741,24 @@ def _launch(*argv: str) -> None:
     )
 
 
+# Kinds that start a window; the same one again within RELAUNCH seconds is a repeat.
+LAUNCHES = {"app", "place", "site", "file", "setting", "site_search", "youtube", "spotify", "google"}
+RELAUNCH = 4.0
+_last_launch: tuple[tuple, float] = ((), 0.0)
+
+
 def run(thing: Thing, argument: str = "") -> str:
     """Do it."""
+    global _last_launch
     kind, target = thing.kind, thing.target
+    if kind in LAUNCHES:
+        # Guard: a retry loop must not open the same window again and again.
+        key = (kind, target, argument.strip().lower())
+        if _last_launch[0] == key and time.monotonic() - _last_launch[1] < RELAUNCH:
+            log.info("act: %s was just opened; not opening it again", thing.label)
+            return f"{thing.label} is already opening"
+        _last_launch = (key, time.monotonic())
+    perf.mark("action_sent")
     if kind == "app":
         _launch("explorer.exe", "shell:AppsFolder\\" + target)
         return f"opened {thing.label}"

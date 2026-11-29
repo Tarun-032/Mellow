@@ -43,6 +43,7 @@ type Incoming =
   | { type: "microphone"; state: MicrophoneState }
   | { type: "mic_level"; level: number }
   | { type: "transcript"; text: string }
+  | { type: "dictation"; text: string }
   | { type: "reply_chunk"; text: string }
   | { type: "speak"; value: boolean }
   | { type: "remind"; text: string; id: string }
@@ -96,6 +97,8 @@ export function useSocket() {
   const [micLevel, setMicLevel] = useState(0);
   const [transcript, setTranscript] = useState("");
   const [reply, setReply] = useState("");
+  // Words from the Type to Mellow mic; `at` makes repeats distinct.
+  const [dictation, setDictation] = useState<{ text: string; at: number } | null>(null);
   // Current error.
   const [error, setError] = useState("");
   const [writing, setWriting] = useState<WritingStatus | null>(null);
@@ -250,6 +253,9 @@ export function useSocket() {
           case "transcript":
             setTranscript(msg.text);
             setReply("");
+            break;
+          case "dictation":
+            setDictation({ text: msg.text, at: Date.now() });
             break;
           case "reply_chunk":
             setReply((r) => r + msg.text);
@@ -463,6 +469,7 @@ export function useSocket() {
     microphone,
     micLevel,
     transcript,
+    dictation,
     reply,
     error,
     writing,
