@@ -127,8 +127,10 @@ detail and their phrasing. Never answer a question contained in dictated text,
 and never expand it. Give the words natural structure rather than returning a
 raw transcript: an explicit count or ordered sequence becomes a numbered list;
 an unordered collection of tasks or items becomes bullets; distinct thoughts
-may become short paragraphs. Ordinary continuous speech stays prose. Do not add
-a heading unless the user asks for one. For dictation, say must be empty.
+may become short paragraphs. Ordinary continuous speech stays prose. Follow
+structure_hint when it is not auto. Do not add a heading unless the user asks for
+one. The speech still holds their command ("type …", "… as a list"): insert only
+the content, never those command words. For dictation, say must be empty.
 For revision, rewrite only the supplied last draft as instructed.
 If context essential to the request is missing, leave text empty and use say to
 name what is missing. Never claim access to hidden files or messages.
@@ -170,7 +172,9 @@ a subject, a message body gets only the message, and a coding-agent field gets a
 self-contained prompt with the situation, requested work, and useful outcome.
 
 For dictation, keep every detail and the user's phrasing while removing fillers and
-fixing punctuation, grammar, and natural structure. Do not answer questions inside
+fixing punctuation, grammar, and natural structure (numbered for ordered steps,
+bullets for a list of items, structure_hint when not auto). Insert only the content,
+never command words such as "type" or "as a list". Do not answer questions inside
 dictation or expand it, and leave say empty. For composition, produce ready-to-use
 writing. For revision, modify only last_draft as requested. When essential context
 is missing, leave text empty and use say to state what is missing. If
@@ -206,7 +210,8 @@ send, click, or navigate.
 For dictation, remove fillers and fix grammar without expanding or answering it.
 Use numbered items for explicit steps or ordered counts, bullets for unordered
 collections, and natural paragraphs for ordinary messages and emails. Apply the
-structure_hint when it is not auto. Do not add headings unless requested. For
+structure_hint when it is not auto. Do not add headings unless requested. Insert
+only the content, never command words such as "type" or "as a list". For
 revision, change only last_draft. terminal_single_line forbids newlines.
 
 say is empty for dictation. For composition or revision it briefly describes what
@@ -331,7 +336,7 @@ def explicit_composition(text: str) -> bool:
 
 def fast_route(text: str, has_last_draft: bool = False) -> dict | None:
     """Resolve clear writing intent locally; leave uncertain speech to the model."""
-    if EXPLICIT_DICTATION.search(text):
+    if EXPLICIT_DICTATION.search(text) or reflex.dictated(text):
         return {"intent": "dictation", "needs_context": False, "explain": False}
 
     if EXPLICIT_REVISION.search(text):
@@ -427,7 +432,7 @@ def structure_hint(text: str) -> str:
     low = text.lower()
     if re.search(r"\b(?:numbered list|numbered steps|numbered points|in order)\b", low):
         return "numbered"
-    if re.search(r"\b(?:bullet list|bullet points|bulleted list|in bullets)\b", low):
+    if re.search(r"\b(?:bullet list|bullet points|bulleted list|in bullets|as a list|in a list|to[\s-]?do list)\b", low):
         return "bulleted"
     if re.search(r"\b(?:in prose|as paragraphs?|normal paragraphs?)\b", low):
         return "prose"

@@ -11,31 +11,43 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-Windows-5b3328?style=flat-square" alt="Windows" />
-  <img src="https://img.shields.io/badge/version-1.2.0-cb7a42?style=flat-square" alt="Version 1.2.0" />
+  <img src="https://img.shields.io/badge/version-1.6.0-cb7a42?style=flat-square" alt="Version 1.6.0" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-f18773?style=flat-square" alt="AGPL 3.0 license" /></a>
 </p>
 
-Mellow is an open-source desktop companion with a real personality and a useful set of hands-free tools. He can listen and answer out loud, understand what is on your screen, point you toward controls, open apps and websites, manage focus sessions and reminders, transcribe meetings, and react with expressive pixel-art animations.
+Mellow is an open-source desktop companion with a real personality and a useful set of hands-free tools. He listens and answers out loud, understands what is on your screen, points and draws to show you things, types for you, can click around for you, takes meeting notes, and reacts with expressive pixel-art animations.
 
-You choose how much intelligence Mellow has and where it runs. Use local models, connect an OpenAI-compatible provider, use an existing Claude Code or Codex subscription, or disable AI entirely and keep only the pet.
-
-## Mellow Demo
+You choose how much intelligence Mellow has and where it runs: local models, an online AI provider, a coding-agent subscription you already have, or no AI at all, just the pet.
 
 https://github.com/user-attachments/assets/8cb9e786-4c55-4077-bd6f-3200aedc5f61
 
+
+## Install
+
+1. Open the [Releases](https://github.com/Tarun-032/Mellow/releases) page.
+2. Download `Mellow-Setup-1.6.0-x64.exe` from the latest release.
+3. Run the installer and follow the first-run setup.
+4. For each part (thinking, hearing, speaking), choose a local, online, agent or pet-only option.
+
+**Updating:** Mellow updates himself from **Settings → Updates**. If you install a new version by hand instead, quit Mellow from the tray first. When the installer asks, **Uninstall before installing** is the cleanest choice; leave **Also delete Mellow data** unticked to keep your settings, downloaded models and saved meetings.
+
+Mellow runs on 64-bit Windows 10 and 11. Voice input and meeting capture need microphone access. For the best motion, turn on **Animation effects** under **Windows Settings → Accessibility → Visual effects**. The installer is not code-signed yet, so Windows SmartScreen may ask you to confirm it.
+
 ## What Mellow can do
 
-- **Talk naturally.** Hold `Ctrl` + `Shift` + `Space`, speak, and hear Mellow answer out loud.
-- **See when invited.** Mellow can inspect the active screen for questions such as “what is this?” without continuously recording it.
-- **Point things out.** Ask where a control is and Mellow's bone pointer moves to the relevant place on screen.
-- **Help around the desktop.** Open apps, folders, and websites, play media, or adjust one application's volume.
-- **Write for you.** Put your cursor in any text box, speak, and Mellow types it in. He never presses Enter, so nothing sends until you do.
-- **Keep you on track.** Set reminders and run configurable Pomodoro focus sessions directly from the pet.
-- **Take meeting notes.** Transcribe your microphone and meeting audio, optionally label the remote speakers separately, generate structured notes with your chosen answer engine, and export the transcript or notes.
-- **Feel alive.** Pet, drag, wake, and watch Mellow react through idle, listening, thinking, talking, sleeping, peeking, and stretching animations.
-- **Look how you like.** Recolour Mellow's coat so he stays easy to see against your wallpaper.
-- **Stay up to date.** Check for new versions and install them without leaving the app.
-- **Work without AI.** Pet-only mode keeps the companion, reminders, and focus tools without downloading models or contacting an AI service.
+- **Talk naturally.** Hold `Ctrl` + `Shift` + `Space`, speak, and hear Mellow answer out loud. Or type to him instead.
+- **Explain your screen.** Ask "what is this?" and he looks at the window in front, only when you ask.
+- **Point and draw.** His bone pointer moves to the control you asked about, and he can circle and highlight things while he explains.
+- **Use your computer (experimental).** Ask him to click, type or scroll and he does it step by step.
+- **Do simple things instantly.** Tabs, windows, volume, media and screenshots happen straight away.
+- **Write for you.** Type exactly what you said, turn it into a list, or have him write a message for you.
+- **Look things up.** Quick facts and deeper research from the web, with sources.
+- **Help around the desktop.** Open apps, folders and websites, play media, or adjust one app's volume.
+- **Keep you on track.** Reminders and Pomodoro focus sessions, right from the pet.
+- **Take meeting notes.** Transcribe your mic and the meeting audio, tell remote speakers apart, and generate structured notes.
+- **Feel alive.** Pet, drag, wake and watch him idle, listen, think, talk, sleep, peek and stretch.
+- **Look how you like.** Recolour his coat so he stands out on your wallpaper.
+- **Work without AI.** Pet-only mode keeps the companion, reminders and focus tools without downloading models or contacting an AI service.
 
 ## Mellow in action
 
@@ -87,35 +99,124 @@ https://github.com/user-attachments/assets/8cb9e786-4c55-4077-bd6f-3200aedc5f61
   </tr>
 </table>
 
-## Let Mellow point the way
+## Talk to Mellow
 
-Sometimes “look in the top-right corner” is not enough. Ask Mellow where something is, and his **bone pointer** moves across your screen to show you the relevant control, with a short explanation beside it.
+Hold `Ctrl` + `Shift` + `Space`, say what you want, and let go. Mellow answers out loud in the voice you chose. When something takes a moment, he says a short line such as "Let me look." so you know he heard you.
 
-Hold `Ctrl` + `Shift` + `Space` and try:
+Can't or don't want to speak? Right-click Mellow and turn on **Type to Mellow**. Click him to open a box in his speech bubble, type your request and press Enter. The mic button in the box fills it from your voice so you can edit before sending.
 
-- “Where is the settings button?”
-- “Show me the export option on this page.”
-- “Where do I click to change this setting?”
+Right-click him for the rest: **Reminders…**, **Pomodoro…** and **Transcribe meeting…**.
 
-Mellow uses available interface information, on-screen text, and screen understanding to locate the target. While he explains it aloud, the pointer and its dialogue stay visible until the spoken response finishes, then the bone returns to following your cursor. Pointing is a visual guide, not an automatic click: you stay in control of what happens next.
+## Point and draw on your screen
 
-Keep the relevant window visible when asking. For screenshot-based help, choose a vision-capable answer model and allow screenshot inspection under **Settings → Advanced**. Screenshots are taken when needed for your request, not continuously; cloud-based screen understanding sends them to your selected provider. Small icons, unusual layouts, or a page that changes after capture can affect pointing accuracy.
+Sometimes "look in the top-right corner" is not enough. Ask Mellow where something is, and his **bone pointer** moves across your screen to the control, with a short explanation beside it.
+
+- "Where is the settings button?"
+- "Show me the export option on this page."
+- "Where do I click to change this setting?"
+
+Pointing is a visual guide, not a click: you stay in control of what happens next. The bone stays until he finishes speaking, then goes back to following your cursor.
+
+### Screen drawings (experimental)
+
+Mellow can also draw while he explains: highlight, circle or outline what he is talking about, with a short caption.
+
+- "Explain this chart."
+- "Circle the save button."
+- "Draw along the triangle's edges and explain them."
+
+Turn on **Screen drawings** in **Settings → Abilities → Screen guidance**. It is off by default. Keep the app still while he explains; clicking, scrolling, typing or switching apps clears the marks, and they never block your mouse or keyboard. When something keeps changing on its own, such as a terminal that is still printing, he highlights the whole area once instead of chasing each line. Say "only point" if you just want the bone.
+
+### Good to know
+
+Pointing and drawing need an AI model that can see images. Screenshots are taken only when your request needs one, never continuously, and an online model receives that screenshot. Keep the window you're asking about visible. Small icons, unusual layouts or a page that changes after capture can affect accuracy. Each drawing makes one planning request, plus at most one closer look.
+
+## Use my computer
+
+Mellow can do things on screen for you, not just show you where they are.
+
+- "Click File and then Save as."
+- "Close this tab and open a new one."
+- "Fill in this form."
+
+He looks at the window in front, does one thing, then looks again, for up to 25 steps. For each click the bone flies to the control first. Talk over him to stop at any step.
+
+He is careful by design:
+
+- Before **sending, deleting, paying, signing out or running a terminal command**, he asks for a spoken yes, unless your request already said to do that.
+- He presses Enter only when you ask (send, search, submit) or when typing into a search or address box.
+- He won't click administrator windows, his own window, or a control that is disabled or covered.
+
+Turn on **Use my computer for me** in **Settings → Abilities → Using your computer**. It is off by default and experimental. It needs an online or agent engine that can see images, and each look sends a screenshot to it. If it is off and you ask for something it covers, Mellow tells you where to turn it on.
+
+It can't yet right-click, drag, replace text already in a box, type into password fields, or run on local models. Requests are recognised by their wording, so if one is refused, try rephrasing with "click", "type" or "then".
+
+### Instant commands
+
+Simple orders happen straight away, without waiting for an AI:
+
+- **Tabs:** "open a new tab", "close this tab", "next tab"
+- **Windows:** "move it to the left", "minimize this", "make it full screen", "maximize the terminal"
+- **Sound and media:** "volume up a bit", "mute", "pause the music", "next song"
+- **Other:** "take a screenshot", and chains like "open Notepad and type hello"
+
+Window and tab commands need **Use my computer** on. Sound, media and screenshots always work.
 
 ## Write with your voice
 
-Talk instead of typing, anywhere on your desktop. Put your cursor where the words should go, hold `Ctrl` + `Shift` + `Space`, say what you want, and let go.
+Click into any text box, hold `Ctrl` + `Shift` + `Space`, say what you want, and let go. It works in documents, email, chat apps and terminal prompts.
 
-Mellow handles both jobs you would expect:
+- **Dictate it.** "Type see you at five" puts in exactly what you said, at once and without a word from Mellow, however long it is.
+- **Shape it.** "Type milk, eggs and bread as a list" turns your words into bullets; "type the steps: …" makes a numbered list. Your words stay your own.
+- **Or describe it.** "Write a reply saying I'll be twenty minutes late" and Mellow writes it with your chosen AI.
+- **Fix it.** Ask again before you touch the text ("make it shorter") and he revises what he wrote instead of starting over.
 
-- **Dictate it.** Say it word for word and it lands as you said it.
-- **Or describe it.** Ask for “a reply saying I’ll be twenty minutes late” and Mellow drafts it with your chosen answer engine.
-- **Fix it.** Ask again while you have not touched the text and he revises what he wrote instead of starting over.
+Mellow only types when you ask with words like "type", "write" or "draft"; anything else is answered as a question. Writing **never presses Enter**, so nothing sends until you do. He writes only into the field you chose, and if he can't confirm the text landed he gives you a draft to copy instead. Password and read-only fields are refused.
 
-It works in documents, email, chat apps, and terminal prompts.
+Turn it on in **Settings → Abilities → Screen-aware writing**. It is off by default.
 
-Because this types into other applications, it is careful by design. Mellow **never presses Enter**, so nothing sends, submits, or runs until you do it yourself. He only writes into the field you already chose, and never clicks or moves your cursor. If he cannot confirm the text landed, he hands you a draft to copy instead. Password and read-only fields are refused outright.
+## Search the web
 
-This is off until you turn it on, under **Settings → Screen-aware writing**.
+Mellow decides on his own when a question needs the internet. Quick facts like weather, prices, scores and news are answered out loud. Ask him to **research** or **look into** something and a coloured bone parks in the corner while you keep working; click it when it's ready to see what he found, with sources.
+
+It is on by default; turn it off in **Settings → Abilities → Web research**. With Gemini, OpenAI, Anthropic or OpenRouter, Mellow uses that provider's own search, which your provider may charge for. Otherwise he uses free public search such as DuckDuckGo. Nothing on your screen is sent for a search.
+
+## Meetings, transcripts and notes
+
+Let Mellow handle the transcript while you focus on the conversation.
+
+### Start a meeting
+
+1. Set up **Speech to text** in Settings with a local model or an online provider.
+2. Right-click Mellow and choose **Transcribe meeting…**. Add a title if you like, pick your microphone, and pick the output device playing the meeting audio.
+3. Use **Check audio levels (2s)** while speaking and playing meeting audio, then click **Start transcription**.
+4. Mellow puts on his glasses and starts writing. Use the bar above him to pause or resume; its **×** ends the meeting and saves the transcript. **Stop & save** in the meeting controls does the same.
+5. When processing finishes, click **View notes**, or find the meeting any time in **Settings → Meetings**.
+
+**You** is your microphone; **Other participant** is the audio from the selected output. During long stretches of speech the live text can lag a few seconds while Mellow waits for a natural pause; no words are dropped. Echo cancellation reduces speaker sound leaking into your mic, but headphones help. Only record with everyone's permission.
+
+### Tell remote speakers apart (experimental)
+
+Mellow can split the remote voices into **Speaker 1**, **Speaker 2** and so on, instead of one **Other participant**.
+
+Turn on **Label remote speakers (experimental)** under **Speaker recognition** in **Settings → Meetings**. The first time, Mellow downloads two small speaker models (about 35 MB). The switch can only be changed between meetings.
+
+- Only remote audio is split. Your microphone stays **You**.
+- Labels appear while recording and are revised when you stop, so one can change at the end.
+- Overlapping or uncertain speech stays **Other participant**.
+- Everything runs on your computer, and the voice measurements are thrown away when the meeting ends.
+
+After a meeting, click a speaker label to **Name** them, **Combine speakers** that are the same person, or **Separate this speaker** to undo that. Regenerate the notes afterwards so they use the new names. Check the labels before relying on them.
+
+### Generate notes
+
+Open a saved meeting, switch to **Notes** and click **Generate notes**. Mellow uses the AI you chose in Settings. Notes cover the overview, key topics, decisions, action items and open questions. You can leave the page while they generate, or click **Regenerate notes** to try again. Check them against the transcript before relying on them.
+
+### Export or copy
+
+In a saved meeting, click **Export**, choose **Transcript** or **Notes**, then pick **Markdown (.md)**, **Plain text (.txt)**, **JSON (.json)** or **Copy to clipboard**. Meetings can also be renamed or deleted from Settings.
+
+Audio is never saved. Online transcription sends audio to your speech provider, and online or agent notes send the transcript to your chosen AI.
 
 ## Make Mellow yours
 
@@ -123,109 +224,48 @@ This is off until you turn it on, under **Settings → Screen-aware writing**.
   <img src="media/features/customization.png" width="88%" alt="The Customize Mellow settings page, showing coat presets and a colour grid beside a preview of Mellow" />
 </p>
 
-Mellow sits on your wallpaper all day, and one coat does not suit every desktop. Click a part of him in the preview, then pick a colour.
+Mellow sits on your wallpaper all day, and one coat doesn't suit every desktop. Click a part of him in the preview, then pick a colour.
 
-- **You choose three things:** the fur, the patch, and the blush.
+- **You choose three things:** the fur, the patch and the blush.
 - **The rest is handled for you.** Shading follows your patch colour, and the eyes and nose stay dark so his face reads clearly on any coat.
-- **Seven presets to start from:** Original, Golden, Chocolate, Husky, Rose, Sky, and Lilac.
+- **Seven presets to start from:** Original, Golden, Chocolate, Husky, Rose, Sky and Lilac.
 - **Or any colour you like,** from the swatch grid or your own hex value.
-- **Nothing changes until you save,** and *Reset to original* brings back the coat he shipped with.
+- **Nothing changes until you save,** and *Reset to original* brings back his first coat.
 
 Find it under **Settings → Customize Mellow**.
 
 ## Choose your setup
 
-Mellow does not force one AI stack on everyone. Each capability can be configured separately.
+Mellow doesn't force one AI on everyone. Pick each part separately, and change it any time in Settings.
 
-| Capability | Local option | Cloud or subscription option |
+| Part | On your computer | Online or subscription |
 | --- | --- | --- |
-| Answers | Any model served by [Ollama](https://ollama.com/) | OpenAI, Anthropic, OpenRouter, Groq, NVIDIA NIM, a custom OpenAI-compatible endpoint, Claude Code, or Codex |
-| Speech to text | NVIDIA Parakeet or Whisper through local ONNX/CTranslate2 runtimes | OpenAI, Groq, or a custom compatible endpoint |
-| Text to speech | Kokoro ONNX with multiple voices | OpenAI, Groq Orpheus, ElevenLabs, OpenRouter, or a custom compatible endpoint |
+| **Thinking** | Any model served by [Ollama](https://ollama.com/) | OpenAI, Anthropic, OpenRouter, Groq, NVIDIA NIM, any OpenAI-compatible API, or a coding-agent subscription: Claude Code, Codex, Cursor, OpenCode or Antigravity |
+| **Hearing** (speech to text) | NVIDIA Parakeet or Whisper | OpenAI, Groq, or a compatible API |
+| **Speaking** (text to speech) | KittenTTS (about 29 MB, 10 voices) or Kokoro (about 340 MB) | OpenAI, Groq Orpheus, ElevenLabs, OpenRouter, or a compatible API |
 
-Local speech models are downloaded once during onboarding and reused afterward. Parakeet and Kokoro require roughly one gigabyte of disk space together. Ollama models are installed and managed separately by Ollama.
+Local speech models download once during setup. Small local thinking models are fine for quick questions; for screen help, drawings and Use my computer, choose an online model or a coding-agent subscription. Ollama models are installed and managed by Ollama.
 
-## Meetings, transcripts, and notes
+## Privacy
 
-Let Mellow handle the transcript while you focus on the conversation. Available starting with Mellow 1.1.0.
+- **Screen:** captured only when your request needs it, never continuously. Screen features can be turned off in Settings.
+- **Microphone:** while Mellow is awake the mic stays open for a short buffer, but only what you say while holding the key is transcribed. A meeting you start captures your mic and the chosen output; audio stays in memory and is never saved.
+- **Local mode:** everything runs on your computer. No API key needed.
+- **Online mode:** only what a feature needs is sent to the provider you chose.
+- **Agent mode:** requests go through the Claude Code, Codex, Cursor, OpenCode or Antigravity app installed on your computer, using its signed-in account.
+- **Pet-only mode:** AI, speech, screen reading and model downloads stay off.
 
-### Start a meeting
-
-1. Configure **Speech to text** in Settings with your local model or cloud provider.
-2. Right-click Mellow and choose **Transcribe meeting…**. Add an optional title, select your microphone, and choose the output device playing the meeting audio.
-3. Use **Check audio levels (2s)** while speaking and playing meeting audio, then click **Start transcription**.
-4. Mellow puts on his glasses and starts writing. Use the bar above him to pause or resume; its **×** button ends the meeting and saves the transcript. You can also use **Stop & save** in the meeting controls.
-5. When processing finishes, click **View notes**, or open **Settings → Meetings** any time to find the saved meeting.
-
-Transcripts group speech into readable turns. **You** means your microphone; **Other participant** means audio from the selected output. During continuous speech the live text can lag a few seconds behind while Mellow waits for a natural pause to split on; no words are dropped. Echo cancellation helps reduce speaker audio leaking into the microphone, but headphones can improve clarity. Only start transcription with everyone's permission.
-
-### Tell remote speakers apart (experimental)
-
-Mellow can separate the remote voices into **Speaker 1**, **Speaker 2**, and so on, instead of labelling all of them **Other participant**.
-
-Turn it on in **Settings → Meetings** under **Speaker recognition**, with **Label remote speakers (experimental)**. The first time, Mellow downloads two speaker models (about 35 MB) and shows the progress there; until they are ready, meetings record with the usual source labels. The switch can only be changed between meetings.
-
-- Only the remote audio is separated. Your microphone stays **You**.
-- Labels appear while recording and are revised when you stop, so a label can change once the meeting finishes.
-- Speech that overlaps or stays uncertain remains **Other participant**.
-- Everything runs on your computer, and the voice measurements are discarded when the meeting ends.
-
-After a meeting, click a speaker label in the transcript to open the speaker editor. Give the speaker a **Name**, choose **Same person as…** and **Combine speakers** to merge two labels, or **Separate this speaker** to undo that. Giving two speakers the same name does not combine them, and combining is reversible. Regenerate existing notes after renaming or combining so the notes use the new labels.
-
-This is experimental and off by default: its accuracy has not been measured against annotated real meetings yet, so check the labels before relying on them.
-
-### Generate structured notes
-
-Open a saved meeting, switch to **Notes**, and select **Generate notes**. Mellow uses the answer engine configured in Settings: a local model, cloud provider, or supported agent connection. Transcription itself does not require generating notes.
-
-Notes cover the overview, key topics, decisions, action items, and open questions when present in the conversation. You can leave the page while they generate, or use **Regenerate notes** to try again. Review generated notes against the transcript before relying on them.
-
-### Export or copy
-
-In a saved meeting, click **Export**, choose **Transcript** or **Notes**, then select:
-
-- **Markdown (.md)** for formatted notes and documentation.
-- **Plain text (.txt)** for a simple, readable copy.
-- **JSON (.json)** for structured data you can use in other tools.
-- **Copy to clipboard** to paste the selected content elsewhere.
-
-Transcripts and notes are exported separately. Saved meetings can also be renamed or deleted from Settings. Audio recordings are not saved; cloud transcription sends audio to your speech provider, and cloud or agent note generation sends the transcript to your chosen answer service.
-
-## Install on Windows
-
-1. Open the [Releases](https://github.com/Tarun-032/Mellow/releases) page.
-2. Download `Mellow-Setup-1.2.0-x64.exe` from the latest release.
-3. Run the installer, then follow Mellow's first-run onboarding.
-4. Choose local, cloud, agent, or pet-only options for each feature.
-
-From 1.2.0 onwards Mellow can update himself: **Settings → Updates** checks for a new release and installs it for you. Mellow 1.1.0 predates that, so it needs this one installed by hand.
-
-Already using Mellow? Quit it from the tray before running the new installer. Keep your existing app data to retain settings, downloaded models, and saved meetings; a clean uninstall is only for removing that data.
-
-Mellow currently supports 64-bit Windows. Microphone access is required for voice input and capturing your side of a meeting. For the best motion and pet reactions, enable **Animation effects** under **Windows Settings → Accessibility → Visual effects**.
-
-The first public binaries are not code-signed, so Windows SmartScreen may ask you to confirm the installer.
-
-## Privacy model
-
-For voice input, Mellow can keep the microphone open while awake to maintain a short pre-roll buffer; push-to-talk selects the audio to transcribe. A meeting you explicitly start captures your microphone and the selected system output, with local echo cancellation to reduce speaker playback in the microphone. Audio stays in memory; saved meetings contain transcripts and notes, not recordings. Cloud transcription sends audio to your selected speech provider. Optional speaker labelling runs entirely on your computer; the voice measurements it compares are discarded when the meeting ends and are never stored with the transcript. Screen capture is request-driven and can be disabled in Settings.
-
-- **Local mode:** supported inference runs on the computer. No API key is required.
-- **Cloud mode:** only the data needed for the selected feature is sent to the provider you configure.
-- **Agent mode:** requests use the locally installed Claude Code or Codex CLI and its signed-in account.
-- **Pet-only mode:** AI, microphone processing, speech, screen reading, and model downloads remain off.
-
-Provider keys are stored in Mellow's local configuration and are redacted from the app's internal configuration responses. Uninstalling offers an optional clean removal of Mellow's settings, WebView cache, Kokoro data, and Mellow-specific Parakeet cache.
+API keys are stored in Mellow's settings on your computer and hidden from the app's own config responses. Uninstalling offers an optional clean removal of Mellow's settings, cache and downloaded voice and speech models.
 
 ## Build from source
 
 ### Requirements
 
-- Windows 10 or Windows 11, 64-bit
+- Windows 10 or 11, 64-bit
 - [Node.js](https://nodejs.org/) 20.19+ or 22.12+
 - [Rust](https://www.rust-lang.org/tools/install) with the stable MSVC toolchain
 - Python 3.12
-- Microsoft C++ Build Tools required by the Tauri/Rust toolchain
+- Microsoft C++ Build Tools (needed by Tauri and Rust)
 
 ### Development setup
 
@@ -244,37 +284,33 @@ npm run tauri dev
 
 ### Build the Windows installer
 
-Quit running copies of Mellow first. The packaged-helper verification needs port `8765` to be free. The sprite-generation step above creates `bone.png`, which is intentionally not tracked in Git.
+Quit any running Mellow first; the packaged-helper check needs port `8765` free. The sprite step above creates `bone.png`, which is not tracked in Git.
 
 ```powershell
 npm run release:windows
 ```
 
-The release command freezes the Python service, verifies its native audio/AI stack and security boundaries, builds the frontend and Tauri application, then produces:
+This packages the Python service, checks its audio, AI and security pieces, builds the app, and produces:
 
 ```text
-src-tauri/target/release/bundle/nsis/Mellow-Setup-1.2.0-x64.exe
+src-tauri/target/release/bundle/nsis/Mellow-Setup-1.6.0-x64.exe
 ```
 
-Large model weights are deliberately excluded from the repository and installer. They are downloaded only when the user selects the corresponding local feature.
+Model weights are not in the repository or the installer. They download only when a user picks that local feature.
 
-## Architecture
-
-Mellow is split into three small layers:
+### Architecture
 
 | Layer | Role |
 | --- | --- |
-| React + TypeScript | Onboarding, Settings, pet UI, panels, and animations |
-| Rust + Tauri | Native windows, tray menu, global shortcuts, cursor tracking, lifecycle, and installer |
-| Python + FastAPI | Speech, models, provider adapters, screen understanding, reminders, and desktop actions |
+| React + TypeScript | Setup, Settings, the pet, panels and animations |
+| Rust + Tauri | Windows, tray menu, hotkeys, cursor tracking, lifecycle and installer |
+| Python + FastAPI | Speech, models, AI providers, screen understanding, reminders and desktop actions |
 
-The installed application bundles the Python runtime and native dependencies, so end users do not need Python, Node.js, or Rust.
-
-Meeting capture also bundles a pinned OpenWhispr/WebRTC echo-cancellation helper and Silero speech detection. `prepare-meeting-aec.py` verifies the helper download and collects its license notices; the release build runs this automatically. Meeting labels distinguish microphone audio (You) from system playback (Other participants), not individual remote speakers. Speaker playback, room acoustics, and simultaneous speech can still affect accuracy.
+The installer bundles the Python runtime and everything it needs, so users don't need Python, Node.js or Rust. Meeting capture also bundles a pinned OpenWhispr/WebRTC echo-cancellation helper and Silero speech detection; `prepare-meeting-aec.py` verifies the helper and collects its licence notices.
 
 ## Contributing
 
-Issues and focused pull requests are welcome. Before opening a pull request, please run the relevant checks:
+Issues and focused pull requests are welcome. Before opening a pull request, please run:
 
 ```powershell
 npm run build
@@ -285,13 +321,13 @@ node scripts\pomodoro.check.ts
 node scripts\updater.check.ts
 ```
 
-Please never include API keys, personal screenshots, model weights, generated installers, or local cache data in a contribution.
+Please never include API keys, personal screenshots, model weights, installers or local cache data.
 
 ## License
 
 Mellow by Tarun Behera is licensed under the [GNU Affero General Public License v3.0](LICENSE), with two additional terms in [NOTICE](NOTICE): modified versions must keep the attribution "Mellow by Tarun Behera" with a link to this repository, and must use their own name, icons and pet art.
 
-Pixelify Sans is distributed under the SIL Open Font License 1.1; its license is included at [`src/pet/pixelify-sans.OFL.txt`](src/pet/pixelify-sans.OFL.txt). Downloaded models and third-party services are not distributed under Mellow's license and remain subject to their respective terms.
+Pixelify Sans is distributed under the SIL Open Font License 1.1; its license is in [`src/pet/pixelify-sans.OFL.txt`](src/pet/pixelify-sans.OFL.txt). Downloaded models and third-party services are not covered by Mellow's license and keep their own terms.
 
 <p align="center">
   Built with care for quiet desktops and busy people.

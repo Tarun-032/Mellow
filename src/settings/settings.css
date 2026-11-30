@@ -1191,9 +1191,11 @@ input[type="range"] {
   background: var(--settings-field);
 }
 
-.line:not(.line--user_said):not(.line--assistant_said) {
+.line--note {
   max-width: 100%;
+  padding: 0 11px;
   color: var(--settings-faint);
+  font-size: 12px;
   background: transparent;
 }
 

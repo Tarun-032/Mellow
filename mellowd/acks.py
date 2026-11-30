@@ -7,6 +7,7 @@ nothing is said until it is ready.
 
 import hashlib
 import logging
+import random
 import threading
 import time
 
@@ -16,13 +17,14 @@ from mellowd import config, wav
 
 log = logging.getLogger("mellowd.acks")
 
-# What Mellow is about to do -> what he says the moment he knows. No neutral "Mm.":
-# a filler before every reply reads as a tic.
+# What Mellow is about to do -> what he may say the moment he knows. No neutral "Mm.":
+# a filler before every reply reads as a tic. Plain questions get none; "wait" is only
+# for an answer that is slow to start. A few wordings each, never the same twice running.
 PHRASES = {
-    "do": "Sure, doing that.",
-    "look": "Let me look.",
-    "write": "Sure, writing it.",
-    "check": "Let me check.",
+    "do": ("Sure, doing that.", "On it.", "Okay, doing that now."),
+    "look": ("Let me look.", "Looking.", "One sec, looking."),
+    "write": ("Sure, writing it.", "Writing that now.", "On it, writing."),
+    "wait": ("One moment.", "Just a moment.", "Give me a second."),
 }
 RETRY_AFTER = 300.0  # a voice that failed (offline cloud, bad key) is retried after this
 
@@ -44,13 +46,23 @@ def key(cfg: dict) -> str:
     return hashlib.sha1("|".join(map(str, parts)).encode()).hexdigest()[:12]
 
 
+_last: dict[str, int] = {}
+
+
 def clip(cfg: dict, name: str):
-    """(samples, rate) in the current voice, or None until prepare() has made its set."""
+    """(text, samples, rate) in the current voice, a different wording than last time,
+    or None until prepare() has made its set."""
     if not cfg["tts"].get("speak"):
         return None
     with _lock:
         ready = _sets.get(key(cfg))
-    return ready.get(name) if ready is not None else None
+    if ready is None or name not in PHRASES:
+        return None
+    options = [i for i in range(len(PHRASES[name])) if i != _last.get(name)] or [0]
+    i = random.choice(options)
+    _last[name] = i
+    samples, rate = ready[(name, i)]
+    return PHRASES[name][i], samples, rate
 
 
 def prepare(cfg: dict) -> None:
@@ -76,18 +88,19 @@ def _make(cfg: dict, k: str) -> None:
     try:
         folder.mkdir(parents=True, exist_ok=True)
         made = {}
-        for name, text in PHRASES.items():
-            path = folder / f"{name}.wav"
-            if path.is_file():
-                made[name] = wav.decode(path.read_bytes())
-                continue
-            audio, rate = tts.synth(text, cfg)
-            if not isinstance(audio, np.ndarray) or audio.size < rate * 0.1:
-                raise RuntimeError("the voice returned no usable audio")
-            part = path.with_suffix(".part")
-            part.write_bytes(wav.encode(audio, rate))
-            part.replace(path)
-            made[name] = wav.decode(path.read_bytes())
+        for name, texts in PHRASES.items():
+            for i, text in enumerate(texts):
+                path = folder / f"{name}-{i}.wav"
+                if path.is_file():
+                    made[(name, i)] = wav.decode(path.read_bytes())
+                    continue
+                audio, rate = tts.synth(text, cfg)
+                if not isinstance(audio, np.ndarray) or audio.size < rate * 0.1:
+                    raise RuntimeError("the voice returned no usable audio")
+                part = path.with_suffix(".part")
+                part.write_bytes(wav.encode(audio, rate))
+                part.replace(path)
+                made[(name, i)] = wav.decode(path.read_bytes())
         with _lock:
             _sets[k] = made
         log.info("quick replies ready for %s", tts.backend(cfg))
