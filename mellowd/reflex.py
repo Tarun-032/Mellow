@@ -59,7 +59,11 @@ _RULES = [
      lambda m: Reflex("new_item", ("ctrl+n",), "Opened a new one.")),
     ("snap", rf"(?:snap|move|put|dock)\s+{_THIS}(?:window\s+)?(?:to\s+)?(?:the\s+)?(?P<side>left|right)(?:\s+side)?",
      lambda m: Reflex("snap_" + m["side"].lower(), ("win+" + m["side"].lower(),), f"Snapped it {m['side'].lower()}.")),
-    ("maximize", rf"maximi[sz]e\s*{_THIS}{_WINDOW}", lambda m: Reflex("maximize", (), "Maximized.")),
+    # "Full screen" means maximize: F11 would hide the tabs and taskbar too.
+    ("maximize", rf"maximi[sz]e\s*{_THIS}{_WINDOW}"
+                 rf"|(?:make|put|turn|set|go)\s+(?:{_THIS}{_WINDOW}\s*)?(?:to\s+|in(?:to)?\s+)?full[\s-]*screen(?:\s+mode)?"
+                 rf"|full[\s-]*screen\s*{_THIS}{_WINDOW}",
+     lambda m: Reflex("maximize", (), "Maximized.")),
     ("minimize", rf"minimi[sz]e\s*{_THIS}{_WINDOW}", lambda m: Reflex("minimize", (), "Minimized.")),
     ("mute", r"(?P<un>un)?mute(?:\s+(?:the\s+)?(?:sound|volume|audio|computer|pc|speakers?))?",
      lambda m: Reflex("unmute" if m["un"] else "mute", (), "Sound's back on." if m["un"] else "Muted.", screen=False)),
@@ -111,7 +115,7 @@ def match(text: str) -> Reflex | None:
 
 # ---- Orders that name a window ------------------------------------------------
 
-_WIN_VERB = re.compile(r"^(?:move|snap|put|drag|push|shift|take|send|dock|minimi[sz]e|maximi[sz]e)\b", re.I)
+_WIN_VERB = re.compile(r"^(?:move|snap|put|drag|push|shift|take|send|dock|make|minimi[sz]e|maximi[sz]e)\b", re.I)
 _NAMED = re.compile(r"\b(?:the|my)\s+(?P<name>[a-z][\w.+-]*)", re.I)
 _NOT_A_NAME = {"left", "right", "side", "screen", "window", "top", "bottom", "whole", "current", "front", "same", "other",
                "it", "this", "that", "the", "my", "a", "an", "to", "everything", "them"}
@@ -135,7 +139,8 @@ def window_order(text: str) -> tuple[str, str] | None:
               "maximize" if re.search(r"\bmaximi[sz]e|\bfull\s*screen", low) else
               "snap_left" if re.search(r"\bleft\b", low) else
               "snap_right" if re.search(r"\bright\b", low) else None)
-    if intent is None:
+    # "Make" only orders a window about full screen: "make the text left" is not one.
+    if intent is None or (low.startswith("make") and intent != "maximize"):
         return None
     # "move chrome ..." names it right after the verb; "take the terminal and ..." after "the".
     after_verb = re.match(r"^\w+\s+(?P<name>[a-z][\w.+-]*)", order, re.I)
@@ -208,40 +213,56 @@ def for_window(intent: str) -> Reflex:
 # ---- Dictation shortcut -------------------------------------------------------
 
 _DICTATE = re.compile(
-    r"^\W*(?:please\s+)?(?:type(?:\s+out)?|type\s+this|write\s+(?:this\s+)?down|take\s+(?:this\s+)?down|dictate)"
+    r"^\W*(?:please\s+)?(?:type\s+(?:this\s+)?exactly|type\s+this(?=\s*[:,-])|type(?:\s+out)?"
+    r"|write\s+(?:this\s+)?down|take\s+(?:this\s+)?down|dictate)"
     r"\s*(?::|,|-)?\s+(?P<words>.+)$", re.I | re.S)
 # "type in notepad, hello" -> "hello"
 _PLACE = re.compile(r"^(?:in|into|on)\s+[^,]{1,40},\s*", re.I)
-# Anything that asks for shape or composition goes to the model, which formats it.
+# Only a plain ask for shape goes to the model ("… as a list", "my to do list: …"); words that
+# merely appear in a long sentence ("first … then", "about") never do. Any length is typed at once.
 _STRUCTURE = re.compile(r"""
-    \b(?:list|lists|bullets?|bulleted|numbered|steps?|to-?do|todos?|checklist|agenda|outline)\b
-  | \b(?:\d+|two|three|four|five|six|seven|eight|nine|ten|a\s+few|some)\s+(?:things|items|tasks|points|steps|ideas|reasons)\b
-  | \bfirst(?:ly)?\b.*\b(?:second(?:ly)?|then|next)\b
-  | \b(?:format|formatted|formatting|neat(?:ly)?|tidy|tidied|properly|nicely|clean(?:ed)?\s+up|table|heading|headings|title|bold|italics?|paragraphs?)\b
+    \b(?:as|in(?:to)?)\s+(?:a\s+)?(?:numbered\s+|bulleted\s+|bullet\s+)?(?:list|bullets|bullet\s+points|checklist|table)\b
+  | ^(?:me\s+)?(?:a|an|my|the|this)\s+(?:[\w-]+\s+){0,2}?(?:list|checklist|agenda|outline)\b
+  | ^(?:the\s+)?steps\b | \b(?:numbered|bulleted|neatly|formatted)\b
+  | \b(?:\d+|two|three|four|five|six|seven|eight|nine|ten)\s+(?:things|items|tasks|points|steps|ideas|reasons)\b
 """, _F)
 _COMPOSE = re.compile(r"""
     ^(?:me\s+)?(?:an?|the|my|some)\s+(?:email|e-mail|mail|message|text|reply|response|answer|prompt|letter|note|poem|story|essay
        |summary|tweet|post|caption|paragraph|bio|description|intro(?:duction)?|cover\s+letter|report)\b
-  | \b(?:saying|that\s+says|asking|telling|explaining|about)\b
+  | ^(?:to|for)\s+\w+(?:\s+\w+)?\s+(?:saying|asking|telling)\b
   | ^(?:something|anything)\b
 """, _F)
-MAX_WORDS = 25
 
 
 def verbatim(text: str) -> str | None:
     """The exact words for "type ..." / "write this down ...", or None for the model.
 
-    Narrow on purpose: no structure cue, nothing to compose, short and plain.
+    Any length; only a plain ask for a list or for something composed goes to the model.
     """
     found = _DICTATE.match(text or "")
     if not found:
         return None
     words = _PLACE.sub("", found["words"].strip())
-    if not words or len(words.split()) > MAX_WORDS:
+    if not words or _STRUCTURE.search(words) or _COMPOSE.search(words):
         return None
-    if _STRUCTURE.search(words) or _COMPOSE.search(words):
-        return None
+    # "Type hello there." spoken: the words open a sentence, so they start with a capital.
+    if re.match(r"^\W*[A-Z]", text) and not words[1:2].isupper():  # never "iPhone" -> "IPhone"
+        words = words[:1].upper() + words[1:]
     return words
+
+
+def dictated(text: str) -> bool:
+    """"Type …" with the user's own words, a list of their items included: tidy and shape, never write anew.
+
+    "milk, eggs and bread as a list" gives the items; "a list of steps to make tea" asks for them.
+    """
+    found = _DICTATE.match(text or "")
+    if not found:
+        return False
+    words = _PLACE.sub("", found["words"].strip())
+    if _COMPOSE.search(words):
+        return False
+    return not _STRUCTURE.search(words) or bool(re.search(r",|:|\band\b", words))
 
 
 # ---- Splitting "open notepad and type hello" ------------------------------------

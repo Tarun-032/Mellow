@@ -212,7 +212,56 @@ type SessionEvent = {
   provider?: string;
   aborted?: boolean;
   status?: string;
+  label?: string;
+  double?: boolean;
+  title?: string;
+  keys?: string;
+  name?: string;
+  what?: string;
+  reason?: string;
 };
+
+/** What Mellow did, in a few words; null hides bookkeeping (routes, "did" echoes). */
+function actionNote(event: SessionEvent): string | null {
+  switch (event.type) {
+    case "screen_captured":
+      return `Looked at ${event.title?.split(" - ").pop() || "the screen"}`;
+    case "clicked":
+      return `${event.double ? "Double-clicked" : "Clicked"} ${event.label || "something"}`;
+    case "click_refused":
+      return `Didn't click ${event.label || "it"}`;
+    case "pressed":
+      return `Pressed ${event.keys}`;
+    case "acted":
+      return event.what === "app" ? `Opened ${event.name}` : null;
+    case "writing_result":
+      return event.status === "inserted" ? `Typed "${event.text}"` : "Didn't type it";
+    case "tool_result":
+      return `Researched ${event.title || event.what}`;
+    case "turn_failed":
+      return event.reason || "That turn failed";
+    default:
+      return null;
+  }
+}
+
+/** Chat lines as they are; each run of actions folded into one quiet line. */
+function transcriptLines(events: SessionEvent[]) {
+  const lines: ({ chat: SessionEvent } | { seq: number; notes: string[] })[] = [];
+  for (const event of events) {
+    if (event.type === "user_said" || event.type === "assistant_said") {
+      lines.push({ chat: event });
+      continue;
+    }
+    const note = actionNote(event);
+    if (!note) continue;
+    const last = lines[lines.length - 1];
+    if (last && "notes" in last) {
+      if (last.notes[last.notes.length - 1] !== note) last.notes.push(note);
+    } else lines.push({ seq: event.seq, notes: [note] });
+  }
+  return lines;
+}
 
 /** Session time range for the history list. */
 function span(started: string, ended: string): string {
@@ -1264,20 +1313,21 @@ export default function Settings() {
                           )}
                           {!historySelecting && openSession?.entry.id === entry.id && (
                             <div className="transcript">
-                              {openSession.events
-                                .filter((event) =>
-                                  event.type !== "session_start" && event.type !== "session_ended"
-                                )
-                                .map((event) => (
-                                  <p key={event.seq} className={`line line--${event.type}`}>
+                              {transcriptLines(openSession.events).map((line) =>
+                                "chat" in line ? (
+                                  <p key={line.chat.seq} className={`line line--${line.chat.type}`}>
                                     <span className="line-who">
-                                      {event.type === "user_said" ? "You" : "Mellow"}
-                                      {event.aborted ? " (cut off)" : ""}
-                                      {event.type === "writing_result" ? ` (writing: ${event.status ?? "unknown"})` : ""}
+                                      {line.chat.type === "user_said" ? "You" : "Mellow"}
+                                      {line.chat.aborted ? " (cut off)" : ""}
                                     </span>
-                                    {event.text || `[${event.type}]`}
+                                    {line.chat.text}
                                   </p>
-                                ))}
+                                ) : (
+                                  <p key={line.seq} className="line line--note">
+                                    {line.notes.join(" · ")}
+                                  </p>
+                                )
+                              )}
                             </div>
                           )}
                         </li>

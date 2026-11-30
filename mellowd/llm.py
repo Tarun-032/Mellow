@@ -380,15 +380,16 @@ CORE = (
 def abilities(cfg: dict) -> str:
     """What Mellow can do, from the user's settings, so every engine answers the same and truthfully."""
     llm_cfg = cfg.get("llm") or {}
-    can = ("mellow can open apps, sites and folders, open, close and switch tabs, snap, minimize or "
-           "maximize the window in front, set the volume and media, take screenshots, set reminders, "
+    can = ("mellow can open apps, sites and folders, set the volume and media, take screenshots, set reminders, "
            "type words after 'type ...' and write drafts into a text box")
+    front = "open, close and switch tabs, snap, minimize or maximize the window in front"
     if not cfg.get("click_enabled"):
-        can += " (clicking on screen is off in settings)"
+        can += (f". use my computer is off in settings, so mellow can't {front} or click on screen;"
+                " for any of those, tell them to turn it on in settings")
     elif llm_cfg.get("mode") == "local":
-        can += " (clicking on screen needs a cloud or agent engine, not this on-device one)"
+        can += f", {front} (clicking on screen needs a cloud or agent engine, not this on-device one)"
     else:
-        can += ", and click and type on screen"
+        can += f", {front}, and click and type on screen"
     if llm_cfg.get("vision") == "off" or llm_cfg.get("vision_ok") is False:
         see = "you cannot see their screen with this model."
     else:

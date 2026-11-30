@@ -1761,6 +1761,9 @@ async def _do_click(session, state, step, shot, confirmed) -> tuple[str, str]:
         reason = click.OFF
     if reason:
         perf.mark("click_blocked")
+        # Kept so a refusal shows what was aimed at: "covering" once hid an unknown target.
+        await asyncio.to_thread(sessions.record, "click_refused", label=target.label, source=target.source,
+                                at=list(click.centre(target)) if target.bounds else None, reason=reason)
         return "", reason
     name = _click_name(target, found)
     # Clicking into a text field to type is harmless; pressing a button may not be.
@@ -3743,7 +3746,10 @@ async def run_turn(session: Session, prompt: str) -> None:
         # From here the model is needed: say so at once, in the active voice.
         ack = _Ack(session, cfg) if prompt and cfg.get("ai_enabled") else None
         clicks = cfg.get("click_enabled") and cfg["llm"]["mode"] in ("cloud", "agent")
-        if prompt and cfg.get("ai_enabled") and not clicks and capture.wants_do(prompt)                 and not writing.fast_route(prompt, session.writer.last is not None):
+        # Also "go to the downloads tab": only the screen could do it (nothing installed goes by that name).
+        if (prompt and cfg.get("ai_enabled") and not clicks
+                and (capture.wants_do(prompt) or (capture.maybe_do(prompt) and await _for_the_screen(session, prompt)))
+                and not writing.fast_route(prompt, session.writer.last is not None)):
             # Code knows this for certain: no model needed to say it.
             await _done_locally(session, cfg, prompt, lambda speak: _deliver(session, _fact(session, "click_off" if not cfg.get("click_enabled") else "click_local"), speak))
             return
@@ -3877,10 +3883,12 @@ LOOKED_RECENTLY = 180.0
 async def _reflex(session: Session, cfg: dict, prompt: str, begin=True, last=True) -> bool:
     """A plain one-key order ("close this tab", "volume up"), done at once."""
     found = reflex.match(prompt)
-    # Keys into the window in front only with Use my computer on; sound and media keys always.
-    if found is None or (found.screen and not cfg.get("click_enabled")):
+    if found is None:
         return False
-    said = await asyncio.to_thread(reflex.run, found)
+    # Keys into the window in front only with Use my computer on; sound and media keys always.
+    # Off: say how to turn it on rather than let a model point or guess.
+    said = (_fact(session, "click_off") if found.screen and not cfg.get("click_enabled")
+            else await asyncio.to_thread(reflex.run, found))
     if not said:
         log.info("reflex %s could not run here; using the usual path", found.intent)
         return False
