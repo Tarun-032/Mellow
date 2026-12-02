@@ -2,4 +2,4 @@
 
 SERVICE = "mellowd"
 PROTOCOL = 1
-VERSION = "1.6.0"
+VERSION = "1.6.1"
