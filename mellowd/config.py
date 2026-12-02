@@ -126,7 +126,8 @@ AGENT_PRESETS = {
         "models": {},
         "protocol": "acp",
         "login": (),
-        "note": "Google's FAQ says using agy inside other apps isn't supported on consumer plans.",
+        # Terms clause 6 allows ACP use since 2026-12-01; agy lists only the plan's models.
+        "note": "Models come from your Antigravity plan. Free and trial plans get only Gemini 4 Hydrogen.",
         # A slim agent (no tools, no default skills) cut ~19k hidden tokens to ~1.6k.
         "acp": {"args": ("--agent", "mellow"), "agent_file": True, "system": "meta", "ready_timeout": 90},
     },
