@@ -56,7 +56,8 @@ def under(target) -> tuple[str, bool]:
 
         with auto.UIAutomationInitializerInThread(debug=False):
             control = auto.ControlFromPoint(*centre(target))
-            if control is None:
+            # Mellow's own window catches the point while the pointer rests on him.
+            if control is None or _ours(control.ProcessId):
                 return "", True
             return str(control.Name or "").strip(), bool(control.IsEnabled)
     except Exception:
@@ -65,6 +66,29 @@ def under(target) -> tuple[str, bool]:
 
 # Kept as a module name so checks can replace it.
 elevated = capture.elevated
+
+
+def _ours(pid: int) -> bool:
+    return pid == os.getpid() or capture._process_name(pid).lower() in {"mellow.exe", "mellowd.exe"}
+
+
+def _beneath(user, top, x: int, y: int):
+    """The first window under Mellow's own at (x, y). press() re-checks once the pointer moves."""
+    user.GetWindow.argtypes, user.GetWindow.restype = [W.HWND, W.UINT], W.HWND
+    user.GetWindowLongW.argtypes = [W.HWND, C.c_int]
+    dwm = C.WinDLL("dwmapi")
+    rect, pid, cloaked = W.RECT(), W.DWORD(), W.DWORD()
+    window = top
+    while window := user.GetWindow(window, 2):  # GW_HWNDNEXT, down the z-order
+        user.GetWindowThreadProcessId(window, C.byref(pid))
+        cloaked.value = 0
+        dwm.DwmGetWindowAttribute(W.HWND(window), 14, C.byref(cloaked), 4)  # DWMWA_CLOAKED: hidden by the shell
+        if (user.IsWindowVisible(window) and not cloaked.value and not _ours(pid.value)
+                and not user.GetWindowLongW(window, -20) & 0x20  # WS_EX_TRANSPARENT
+                and user.GetWindowRect(window, C.byref(rect))
+                and rect.left <= x < rect.right and rect.top <= y < rect.bottom):
+            return window
+    return None
 
 
 def blocked(target, hwnd: int, enabled: bool = True) -> str:
@@ -77,12 +101,17 @@ def blocked(target, hwnd: int, enabled: bool = True) -> str:
     # The window that would receive the click. It need not be the active one:
     # a real click activates it, exactly as the user's own click would.
     top = user.GetAncestor(user.WindowFromPoint(W.POINT(*centre(target))), 2)  # GA_ROOT
+    pid = W.DWORD()
+    user.GetWindowThreadProcessId(top, C.byref(pid))
+    # The pet's full-screen window catches the point while the pointer rests on him
+    # (always, right after typing to him); judge the window under it.
+    if top and _ours(pid.value) and not guide.same_app(top, hwnd):
+        top = _beneath(user, top, *centre(target))
+        user.GetWindowThreadProcessId(top, C.byref(pid))
     # A menu or dialog of the same app may sit on top; another app may not.
     if not top or not guide.same_app(top, hwnd):
         return "Something is covering that, so I didn't click."
-    pid = W.DWORD()
-    user.GetWindowThreadProcessId(top, C.byref(pid))
-    if pid.value == os.getpid() or capture._process_name(pid.value).lower() in {"mellow.exe", "mellowd.exe"}:
+    if _ours(pid.value):
         return "That's my own window, so I won't click it."
     # Windows silently drops input sent to a higher-privilege window.
     if elevated(pid.value) and not elevated(os.getpid()):
@@ -120,10 +149,25 @@ def _at(user, x: int, y: int) -> bool:
     return abs(now.x - x) <= 2 and abs(now.y - y) <= 2
 
 
-def press(target, hwnd: int, double: bool = False, wheel: int = 0) -> bool:
+def pointer() -> tuple[int, int]:
+    now = W.POINT()
+    _user().GetCursorPos(C.byref(now))
+    return now.x, now.y
+
+
+def go_home(state: dict) -> None:
+    """End of a task: the pointer goes back where the user left it, unless they moved it since."""
+    home, last = state.pop("pointer_home", None), state.pop("pointer_last", None)
+    if home and last and _at(_user(), *last):
+        _user().SetCursorPos(*home)
+
+
+def press(target, hwnd: int, double: bool = False, wheel: int = 0, restore: bool = True) -> bool:
     """Move the pointer there, left-click (or turn the wheel), and put the pointer back.
 
     `wheel` is notches to scroll instead of clicking: positive is up.
+    restore=False leaves the pointer on the target: a hover submenu (Docs' File > Download)
+    closes the moment the pointer leaves it.
 
     False, with nothing clicked, when the pointer is not on the target or
     something other than the app is under it.
@@ -171,7 +215,8 @@ def press(target, hwnd: int, double: bool = False, wheel: int = 0) -> bool:
             time.sleep(0.06)
         return True
     finally:
-        user.SetCursorPos(old.x, old.y)
+        if restore:
+            user.SetCursorPos(old.x, old.y)
 
 
 # The only keys Mellow presses. Enter can send or run something: callers ask first.
