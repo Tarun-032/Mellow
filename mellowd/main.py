@@ -1776,9 +1776,12 @@ async def _do_click(session, state, step, shot, confirmed) -> tuple[str, str]:
     double = step.double and step.action == "click"
     log.info("clicking %r (%s) at %s, double=%s, control there: %r",
              target.label, target.source, click.centre(target), double, found[:60])
-    if not await asyncio.to_thread(click.press, target, shot.hwnd, double):
+    # The pointer stays on what was clicked until the task ends (see _do_steps).
+    state.setdefault("pointer_home", await asyncio.to_thread(click.pointer))
+    if not await asyncio.to_thread(click.press, target, shot.hwnd, double, 0, False):
         perf.mark("click_blocked")
         return "", "Something got in the way, so I didn't click."
+    state["pointer_last"] = click.centre(target)
     perf.mark("click_sent")
     await asyncio.to_thread(sessions.record, "clicked", label=name, source=target.source, double=double)
     await asyncio.sleep(0.15)
@@ -1900,6 +1903,13 @@ async def _do_open(step) -> tuple[str, str]:
 
 
 async def _do_steps(session, cfg, state, speak, partial, token) -> str:
+    try:
+        return await _do_steps_inner(session, cfg, state, speak, partial, token)
+    finally:
+        await asyncio.to_thread(click.go_home, state)
+
+
+async def _do_steps_inner(session, cfg, state, speak, partial, token) -> str:
     """Look, do one thing, look again, until the request is done or something stops it."""
     done = state["log"]
     # A step the user just said yes to resumes here.
@@ -2465,17 +2475,35 @@ async def _invalidate_drawing(session, reason="native_failure") -> None:
         await send(session.ws, type="state", state="idle", interrupted=True)
 
 
+def _covered(hwnd: int, regions) -> bool:
+    """Another app's window now sits over a marked thing (a window capture can't see that)."""
+    for left, top, width, height in regions:
+        top_hwnd = capture.top_window_at(int(left + width / 2), int(top + height / 2))
+        if top_hwnd and top_hwnd != hwnd and not reflex._ours(top_hwnd):
+            return True
+    return False
+
+
+# With only a clean (Mellow-hidden) capture for this app, sample this seldom unless the user acts.
+CLEAN_WATCH_SECONDS = 2.0
+
+
 async def _watch_drawing(session, frame, scene):
-    # Clean local samples only; persistent changes to the marked things retire it.
+    # Local samples only; persistent changes to the marked things retire it. The window's
+    # own rendering is used when it matches the screen, so Mellow never hides (no blink
+    # in recordings); otherwise clean captures, fewer of them.
     baseline = frame
     changed_samples = 0
     reason = "source_changed"
     looks, steady_at = [], frame.captured
+    own, clean_at = None, time.monotonic()  # own: None untested, True trusted, False unusable
+
+    def regions():
+        return _drawing_regions(scene, getattr(session, "drawing_observed_regions", ()))
 
     def compare(pixels):
         # Only the marked things matter; everything around them may change.
-        return baseline.content_changed(
-            pixels, targets=_drawing_regions(scene, getattr(session, "drawing_observed_regions", ())))
+        return baseline.content_changed(pixels, targets=regions())
 
     try:
         while session.drawing_scene is scene:
@@ -2489,14 +2517,32 @@ async def _watch_drawing(session, frame, scene):
                 reason = "display_changed"
                 break
             seen_at = time.monotonic()
-            sampled = await _clean_capture(session, lambda: capture.frame(frame.monitor))
-            if sampled is None:
-                reason = "capture_unavailable"
-                break
-            _, pixels, _ = sampled
+            pixels = None
+            if own is not False:
+                pixels = await asyncio.to_thread(capture.window_pixels, frame.hwnd, frame.monitor)
+                if pixels is not None and own is None:
+                    # Trust the window's own rendering only if it matches what was on screen.
+                    own = not await asyncio.to_thread(compare, pixels)
+                    perf.visual_recorder()("watch_own_capture", own)
+                    if not own:
+                        pixels = None
+                elif pixels is None:
+                    own = False
+            if pixels is not None:
+                changed = "gone" if await asyncio.to_thread(_covered, frame.hwnd, regions()) else None
+            else:
+                if seen_at - clean_at < CLEAN_WATCH_SECONDS and capture.idle_seconds() > 1.0:
+                    continue
+                clean_at = seen_at
+                sampled = await _clean_capture(session, lambda: capture.frame(frame.monitor))
+                if sampled is None:
+                    reason = "capture_unavailable"
+                    break
+                _, pixels, _ = sampled
+                changed = None
             if session.drawing_scene is not scene:
                 return
-            changed = await asyncio.to_thread(compare, pixels)
+            changed = changed or await asyncio.to_thread(compare, pixels)
             looks = [*looks[-5:], drawing.observation(pixels)]
             if not changed:
                 steady_at = seen_at
@@ -2730,10 +2776,22 @@ async def _visual_sample(session, shot, samples):
     if (hwnd != shot.hwnd or capture.window_rect(shot.hwnd) != shot.window
             or capture.known_monitor(shot.monitor) != shot.monitor):
         return False
-    sampled = await _clean_capture(session, lambda: capture.frame(shot.monitor))
-    if sampled is None:
-        return False
-    _, pixels, _ = sampled
+    # The window's own rendering when it has one (no hiding, no blink). One kind per sample
+    # set, decided by its first sample, so motion is never two capture kinds disagreeing.
+    pixels = None
+    kind = getattr(session, "motion_capture", None)
+    if kind is None or kind[0] is not samples:
+        pixels = await asyncio.to_thread(capture.window_pixels, shot.hwnd, shot.monitor)
+        session.motion_capture = kind = (samples, pixels is not None)
+    elif kind[1]:
+        pixels = await asyncio.to_thread(capture.window_pixels, shot.hwnd, shot.monitor)
+        if pixels is None:
+            return False
+    if pixels is None:
+        sampled = await _clean_capture(session, lambda: capture.frame(shot.monitor))
+        if sampled is None:
+            return False
+        _, pixels, _ = sampled
     hwnd, _, _ = capture.window_on_monitor(shot.monitor)
     if hwnd != shot.hwnd or capture.window_rect(shot.hwnd) != shot.window:
         return False
@@ -3746,10 +3804,13 @@ async def run_turn(session: Session, prompt: str) -> None:
         # From here the model is needed: say so at once, in the active voice.
         ack = _Ack(session, cfg) if prompt and cfg.get("ai_enabled") else None
         clicks = cfg.get("click_enabled") and cfg["llm"]["mode"] in ("cloud", "agent")
+        # Words for a text box go to writing; a plain question's "conversation" route does not count.
+        draft = getattr(getattr(session, "writer", None), "last", None)
+        writes = bool(prompt) and (writing.fast_route(prompt, draft is not None)
+                                   or {}).get("intent", "conversation") != "conversation"
         # Also "go to the downloads tab": only the screen could do it (nothing installed goes by that name).
-        if (prompt and cfg.get("ai_enabled") and not clicks
-                and (capture.wants_do(prompt) or (capture.maybe_do(prompt) and await _for_the_screen(session, prompt)))
-                and not writing.fast_route(prompt, session.writer.last is not None)):
+        if (prompt and cfg.get("ai_enabled") and not clicks and not writes
+                and (capture.wants_do(prompt) or (capture.maybe_do(prompt) and await _for_the_screen(session, prompt)))):
             # Code knows this for certain: no model needed to say it.
             await _done_locally(session, cfg, prompt, lambda speak: _deliver(session, _fact(session, "click_off" if not cfg.get("click_enabled") else "click_local"), speak))
             return
@@ -3757,6 +3818,7 @@ async def run_turn(session: Session, prompt: str) -> None:
         if (prompt and cfg.get("click_enabled") and cfg.get("ai_enabled")
                 and cfg["llm"]["mode"] in ("cloud", "agent") and llm.vision_ok(cfg["llm"])
                 and (capture.wants_do(prompt) or _follows_task(session, prompt)
+                     or (capture.asks_to_do(prompt) and not writes and not writing.EXPLICIT_REVISION.search(prompt))
                      or await _for_the_screen(session, prompt))):
             ack.say("do")
             await _do(session, prompt)

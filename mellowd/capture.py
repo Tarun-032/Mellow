@@ -228,8 +228,50 @@ _STEP = r"double[\s-]?click|right[\s-]?click|click|press|tap|hit|select|scroll|s
 # An order to operate what is on screen ("click save", "close this tab", "scroll
 # down"), or any request that chains a second step ("... and then click send").
 OPERATE_RE = re.compile(
-    rf"""^\W*{_POLITE}(?:{_STEP}|push|fill|copy|undo|tick|untick|uncheck|toggle|minimi[sz]e|maximi[sz]e|expand|collapse)\b
+    rf"""^\W*{_POLITE}(?:{_STEP}|push|fill|copy|undo|tick|untick|uncheck|toggle|minimi[sz]e|maximi[sz]e|expand|collapse
+        |download|export|print|rename|share|upload|attach|bookmark|refresh|reload|delete|archive|duplicate|convert(?!\s+[\d.])
+        |install|uninstall|unzip|zip|sign\s+(?:in|out)|log\s*(?:in|out)|zoom\s+(?:in|out))\b
       | \b(?:and|then)\s+(?:then\s+)?(?:{_STEP}|choose|pick|type|write|search|open|enter)\b""", _F)
+
+# A polite request to Mellow ("can you / please / I want you to …") whose verb isn't talk:
+# with Use my computer on, the loop's planner sees the screen and does it or asks.
+_REQUEST = re.compile(
+    r"""^\W*(?:(?:hey\s+)?mellow\W+)?(?:(?:okay|ok|so|and|now)\W+)*
+      (?:(?:can|could|would|will)\s+(?:you|u|ya)|please|pls|plz|i(?:\s+would|'d)?\s+(?:want|need|like)\s+you\s+to|go\s+ahead\s+and)
+      \W+(?:(?:please|just|also|quickly)\W+)*(?P<verb>[a-z]+)""", _F)
+# Verbs that ask for words, a look, a known action or writing: those paths handle them.
+_TALK = frozenset("""tell explain describe summarize summarise say answer translate define teach show help read give
+    list name recommend suggest think calculate compute compare check find look search research google remind
+    remember forget set start stop pause resume play open launch run go switch bring write draft compose type dictate
+    reply respond see hear understand repeat spell count guess imagine sing talk chat be keep let do tell""".split())
+
+
+# A bare order to change what is on screen ("make the title bold", "mute the video").
+_UI_ORDER = re.compile(
+    r"""^\W*(?:(?:hey\s+)?mellow\W+)?(?:(?:yo|so|and|now|ok(?:ay)?|also|quickly|just|please|then)\W+)*
+      (?:bold|unbold|italici[sz]e|underline|highlight|cent(?:er|re)|align|indent|outdent|(?:add|insert)(?!\s+\d)|create\s+(?:an?\s+)?(?:new|folder|file|tab|doc|document|slide|sheet|copy|shortcut|playlist|event)|remove
+        |move(?!\s+on)|sort|filter|mute|unmute|empty|clear|star|unstar|mark|flag|pin|unpin|forward|accept|decline|reject
+        |dismiss|skip|subscribe|unsubscribe|(?:follow|unfollow|like|unlike)\s+(?:this|that|it|the|them|him|her)|enable|disable|apply|join|cut|crop|rotate
+        |resize|flip|hide|unhide|exit|lock|unlock|retry|increase|decrease|shrink|enlarge|change\s+(?:this|that|it|the|my|all|to)
+        |download|export|print|rename|share|upload|attach|bookmark|refresh|reload|delete|archive|duplicate|convert(?!\s+[\d.])
+        |make\s+(?:this|that|it|the|these|those|everything|all|my)|(?:turn|switch)\s+(?:on|off|this|that|it|the|everything|all|my)\b|(?:turn|switch)\s+(?:[\w'-]+\s+){1,3}?(?:back\s+)?(?:on|off)
+        |set\s+(?:the|this|it|that)\s+(?!timer|alarm|reminder)|put\s+(?:this|that|it|the|these|those)|(?:go\s+)?full[\s-]?screen
+        |go\s+(?:back|forward)|(?:log|sign)\s+me\s+(?:in|out)|get\s+rid\s+of|show\s+(?:hidden|all|more|fewer|less)
+        |(?:check|tick)\s+(?:the\s+|this\s+|that\s+)?(?:box|checkbox))\b""", _F)
+# "I want this as a PDF", "get me a PDF of this": a file of what's on screen.
+_AS_FILE = re.compile(
+    r"""\b(?:as|into|to)\s+(?:an?\s+)?(?:pdf|docx?|word\s+(?:doc|file|document)|png|jpe?g|csv|xlsx|excel\s+file)\b
+      | \ban?\s+(?:pdf|png|jpe?g|csv|docx?)\s+(?:of|from)\s+(?:this|that|it|the)\b""", _F)
+
+
+def asks_to_do(text: str) -> bool:
+    """"Can you download this as a PDF?", "make the title bold": asked to do something, in words no list has."""
+    if ASKS_HOW.search(text) or WHERE_RE.search(text):
+        return False
+    found = _REQUEST.match(text)
+    if found:
+        return found["verb"].lower() not in _TALK
+    return bool(_UI_ORDER.match(text)) or bool(_AS_FILE.search(text) and not _NOT_AN_ORDER.search(text))
 # "Open the new tab" may be an app on this machine or a control on screen; the
 # caller sends it to the screen only when nothing installed goes by that name.
 OPEN_RE = re.compile(rf"^\W*{_POLITE}(?:open|launch|bring\s+up|play|pause|resume|go\s+to|switch\s+to)\b", _F)
@@ -499,6 +541,63 @@ def window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
         return (left, top, width, height) if width > 0 and height > 0 else None
     except Exception:
         return None
+
+
+def window_pixels(hwnd: int, monitor: dict):
+    """The window's own rendering (PrintWindow) on a monitor-sized canvas, or None if unusable.
+
+    Mellow's overlays are other windows, so nothing has to hide from capture: no blink in
+    recordings or screen shares. Callers check it matches the screen before trusting it.
+    """
+    try:
+        import numpy as np
+
+        W = ctypes.wintypes
+        user, gdi = ctypes.windll.user32, ctypes.windll.gdi32
+        rect = W.RECT()
+        if not hwnd or not user.GetWindowRect(W.HWND(hwnd), ctypes.byref(rect)):
+            return None
+        width, height = rect.right - rect.left, rect.bottom - rect.top
+        if width <= 0 or height <= 0:
+            return None
+        gdi.CreateCompatibleBitmap.restype = gdi.CreateCompatibleDC.restype = user.GetWindowDC.restype = W.HANDLE
+        source = user.GetWindowDC(W.HWND(hwnd))
+        memory = gdi.CreateCompatibleDC(W.HANDLE(source))
+        bitmap = gdi.CreateCompatibleBitmap(W.HANDLE(source), width, height)
+        try:
+            gdi.SelectObject(W.HANDLE(memory), W.HANDLE(bitmap))
+            if not user.PrintWindow(W.HWND(hwnd), W.HANDLE(memory), 2):  # PW_RENDERFULLCONTENT
+                return None
+            header = (ctypes.c_uint32 * 10)(40, width, (-height) & 0xFFFFFFFF, 1 | (32 << 16), 0, 0, 0, 0, 0, 0)
+            raw = ctypes.create_string_buffer(width * height * 4)
+            if not gdi.GetDIBits(W.HANDLE(memory), W.HANDLE(bitmap), 0, height, raw, header, 0):
+                return None
+        finally:
+            gdi.DeleteObject(W.HANDLE(bitmap))
+            gdi.DeleteDC(W.HANDLE(memory))
+            user.ReleaseDC(W.HWND(hwnd), W.HANDLE(source))
+        window = np.frombuffer(raw.raw, np.uint8).reshape(height, width, 4)[:, :, 2::-1]
+        if int(window.max()) - int(window.min()) < 8:
+            return None  # black or blank: this app doesn't draw for PrintWindow
+        canvas = np.zeros((monitor["height"], monitor["width"], 3), np.uint8)
+        left, top = rect.left - monitor["left"], rect.top - monitor["top"]
+        x0, y0 = max(left, 0), max(top, 0)
+        x1, y1 = min(left + width, monitor["width"]), min(top + height, monitor["height"])
+        if x1 <= x0 or y1 <= y0:
+            return None
+        canvas[y0:y1, x0:x1] = window[y0 - top:y1 - top, x0 - left:x1 - left]
+        return canvas
+    except Exception:
+        log.debug("window capture failed", exc_info=True)
+        return None
+
+
+def top_window_at(x: int, y: int) -> int:
+    """The top-level window the user sees at a physical point (click-through overlays are skipped)."""
+    user = ctypes.windll.user32
+    user.WindowFromPoint.restype = user.GetAncestor.restype = ctypes.c_void_p
+    child = user.WindowFromPoint(ctypes.wintypes.POINT(x, y))
+    return int(user.GetAncestor(ctypes.c_void_p(child), 2) or 0) if child else 0  # GA_ROOT
 
 
 def elevated(pid: int) -> bool:

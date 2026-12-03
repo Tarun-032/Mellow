@@ -758,6 +758,12 @@ def candidates(
             continue
         keep.append(row)
 
+    # A list item holding a set of choices ("Small Standard Large") is not one thing to
+    # click: its centre lands on whichever choice sits in the middle. Offer the choices.
+    choices = [r for r in keep if r[6] == "uia" and r[5] in ("radio button", "checkbox")]
+    keep = [r for r in keep if not (r[6] == "uia" and r[5] == "list item"
+                                    and sum(_covers(r, c) for c in choices) >= 2)]
+
     # Same words in the same place from both tiers
     merged: list[tuple] = []
     by_text: dict[str, list[tuple]] = {}

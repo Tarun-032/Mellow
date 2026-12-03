@@ -34,6 +34,8 @@ _REVEALS_MORE = re.compile(r"^(?:more|showmore|seemore|showall|seeall|viewall|vi
 MAX_AGENT_UIA = 40
 MAX_AGENT_OCR = 24
 NORMALIZED_EDGE = 1000
+# A visual pick snaps to a measured control at most this many times its own area.
+SNAP_GROWTH = 8
 # How far past 0 or 1000 a coordinate may be written and still mean the edge.
 EDGE_SLACK = 15
 
@@ -705,6 +707,9 @@ def _agent_target(raw: str, shot, measured: list[point.Target], candidates: list
         and candidate.enabled
         and candidate.visible
         and _inside(candidate.bounds, cx, cy, 3)
+        # Not onto a far bigger control: the middle of a list item holding
+        # "Small Standard Large" is Standard, wherever the model pointed.
+        and candidate.bounds[2] * candidate.bounds[3] <= SNAP_GROWTH * max(1.0, bounds[2] * bounds[3])
     ]
     if overlaps:
         chosen = min(overlaps, key=lambda candidate: candidate.bounds[2] * candidate.bounds[3])
