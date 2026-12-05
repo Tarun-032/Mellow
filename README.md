@@ -19,7 +19,7 @@ Mellow is an open-source desktop companion with a real personality and a useful 
 
 You choose how much intelligence Mellow has and where it runs: local models, an online AI provider, a coding-agent subscription you already have, or no AI at all, just the pet.
 
-https://github.com/user-attachments/assets/8cb9e786-4c55-4077-bd6f-3200aedc5f61
+https://github.com/user-attachments/assets/a10144e7-777c-487c-8da3-c4718859b4df
 
 
 ## Install
