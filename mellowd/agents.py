@@ -644,6 +644,43 @@ CLAUDE_TRIM = (
     "--no-chrome",
 )
 
+# Keeps the system prompt byte-identical across turns, so its cache always hits.
+# Sent only when this CLI's --help lists it; older installs simply go without.
+CLAUDE_STABLE = ("--exclude-dynamic-system-prompt-sections",)
+_CLAUDE_OPTIONAL = CLAUDE_STABLE   # what the probe looks for, whatever CLAUDE_STABLE is later set to
+_CLAUDE_SUPPORTED: set[str] | None = None
+
+# The person's subscription pays, never a stray API key; no update checks or telemetry on the way.
+CLAUDE_ENV_DROP = ("ANTHROPIC_API_KEY",)
+CLAUDE_ENV = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1"}
+
+
+def claude_env() -> dict[str, str]:
+    """The environment every Claude Code process starts with."""
+    env = {k: v for k, v in os.environ.items() if k.upper() not in CLAUDE_ENV_DROP}
+    return {**env, **CLAUDE_ENV}
+
+
+async def probe_claude_flags(prefix: list[str]) -> None:
+    """Which optional flags this Claude Code accepts: once, at warm-up (~70 ms)."""
+    global _CLAUDE_SUPPORTED
+    if _CLAUDE_SUPPORTED is not None:
+        return
+    text = ""
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *prefix, "--help", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            env=claude_env(), creationflags=CREATE_NO_WINDOW,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), 15)
+        text = out.decode("utf-8", errors="replace")
+    except Exception as exc:
+        log.info("claude --help probe failed: %s", exc)
+        if proc is not None and proc.returncode is None:
+            proc.kill()
+    _CLAUDE_SUPPORTED = {flag for flag in _CLAUDE_OPTIONAL if flag in text}
+
 # A Mellow turn only asks for text or a structured locator result. Disable every
 # Codex capability that can initialize tools, apps, plugins, browsing, or agents.
 CODEX_TRIM = (
@@ -707,6 +744,7 @@ def build_argv(
             "--system-prompt",
             system,
             *CLAUDE_TRIM,
+            *(f for f in CLAUDE_STABLE if f in (_CLAUDE_SUPPORTED or ())),
             "--tools",
             "",
             "--max-turns",
@@ -1258,6 +1296,7 @@ class _ClaudeWorker:
         WORKSPACE.mkdir(parents=True, exist_ok=True)
         self.directory = WORKSPACE / f"prepared-{uuid.uuid4().hex}"
         await asyncio.to_thread(self.directory.mkdir, parents=True, exist_ok=True)
+        await probe_claude_flags(prefix)
         argv = build_argv(
             prefix,
             "claude",
@@ -1277,6 +1316,7 @@ class _ClaudeWorker:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=1 << 24,
+                env=claude_env(),
                 creationflags=CREATE_NO_WINDOW,
             )
             self.err_task = asyncio.create_task(self._drain_err())
@@ -2426,6 +2466,7 @@ async def _stream(agent_id: str, turn: Invocation, usage_out: dict | None = None
             stderr=asyncio.subprocess.PIPE,
             # The default 64KB readline limit is real here
             limit=1 << 24,
+            env=claude_env() if agent_id == "claude" else None,
             creationflags=CREATE_NO_WINDOW,
         )
     except BaseException:

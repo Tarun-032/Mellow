@@ -230,6 +230,8 @@ async def _anthropic(section: dict, question: str, system: str, timeout: float):
             "max_tokens": MAX_TOKENS,
             "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 3}],
         }, timeout)
+        if body.get("stop_reason") == "refusal":
+            raise RuntimeError("Anthropic declined the search")
         content += body.get("content") or []
         if body.get("stop_reason") != "pause_turn":
             break

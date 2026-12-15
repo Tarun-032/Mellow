@@ -176,7 +176,7 @@ TTS_ENGINES = {
     "kokoro": ("Kokoro", 337, "local_voice", KOKORO_VOICES),
 }
 
-# Passed straight through to the provider as `reasoning_effort`
+# Passed straight through as `reasoning_effort`; Anthropic gets low/medium/high as output_config.effort
 REASONING_EFFORTS = ("", "none", "default", "low", "medium", "high")
 
 # Subscription-backed coding agents expose a smaller
@@ -450,7 +450,7 @@ def validate(candidate: dict) -> dict:
     _number(llm, "max_tokens", 1, 8192, "max tokens")
     if not isinstance(llm["max_tokens"], int):
         raise ValueError("max tokens must be a whole number")
-    # 2 is the OpenAI ceiling. Anthropic's is 1
+    # 2 is the OpenAI ceiling. Anthropic's is 1, on the models that still take it
     _number(llm, "temperature", 0.0, 2.0, "temperature")
     effort = str(llm.get("reasoning_effort") or "").strip().lower()
     if effort not in REASONING_EFFORTS:

@@ -209,6 +209,11 @@ class _Stream:
             self.reasoning,
             self.model or "(not reported)",
         )
+        if self.finish == "refusal":
+            # A safety decline. With chunks, the part already spoken stays spoken.
+            log.warning("model declined (stop_reason=refusal) after %d chunks", self.chunks)
+            if not self.chunks:
+                raise RuntimeError("the model declined to answer that one.")
         if self.chunks:
             return
         # "length" is OpenAI's word for truncation, "max_tokens" is Anthropic's.
@@ -902,37 +907,60 @@ def _with_image_anthropic(messages: list[dict], image_b64: str) -> list[dict]:
     return out
 
 
+# Which Claude models accept each request field; the rest answer it with a 400.
+_TEMPERATURE_OK = ("claude-3", "claude-sonnet-4-2", "claude-opus-4-2", "claude-opus-4-1", "claude-sonnet-4-5",
+                   "claude-haiku-4-5", "claude-opus-4-5", "claude-opus-4-6", "claude-sonnet-4-6")
+_EFFORT_OK = ("claude-opus-4-5", "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8", "claude-sonnet-4-6",
+              "claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-fable-5", "claude-mythos-5")
+_SCHEMA_OK = ("claude-sonnet-4-5", "claude-sonnet-4-6", "claude-opus-4-5", "claude-opus-4-6", "claude-opus-4-7",
+              "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5", "claude-haiku-5",
+              "claude-fable-5", "claude-mythos-5")
+# fallbacks="default" (beta server-side-fallback-2026-07-01).
+_FALLBACK_OK = ("claude-fable-5-1", "claude-fable-5-2", "claude-opus-5", "claude-sonnet-5-5")
+
+
 @perf.model_stream
 async def _anthropic(
     cfg: dict, messages: list[dict], image_b64: str | None = None
 ) -> AsyncIterator[str]:
+    raw = bool(cfg.get("raw"))
+    system = cfg["system_prompt"]
+    if not raw:
+        # The per-turn screen rule rides in the latest question, so `system` stays
+        # byte-identical across turns and its cache holds; no text question, it stays in `system`.
+        anchored, reminder = _anchored(cfg, messages), _reminder_for(cfg)
+        messages = _with_memory(anchored, reminder)
+        if messages == anchored:
+            system = f"{system}\n{reminder}"
     if image_b64:
         messages = _with_image_anthropic(messages, image_b64)
-    raw = bool(cfg.get("raw"))
+    model = cfg["model"]
     payload = {
-        "model": cfg["model"],
+        "model": model,
         # Anthropic keeps `system` out of `messages` entirely
-        "system": (
-            cfg["system_prompt"]
-            if raw
-            else f"{cfg['system_prompt']}\n{_reminder_for(cfg)}"
-        ),
-        "messages": messages if raw else _anchored(cfg, messages),
+        "system": system,
+        "messages": messages,
         "max_tokens": cfg["max_tokens"],
-        # Anthropic's ceiling is 1.0 where OpenAI's is 2.0.
-        "temperature": min(cfg["temperature"], 1.0),
         "stream": True,
     }
+    if model.startswith(_TEMPERATURE_OK):
+        # Anthropic's ceiling is 1.0 where OpenAI's is 2.0.
+        payload["temperature"] = min(cfg["temperature"], 1.0)
+    if cfg.get("reasoning_effort") in ("low", "medium", "high") and model.startswith(_EFFORT_OK):
+        payload["output_config"] = {"effort": cfg["reasoning_effort"]}
     headers = {
         "x-api-key": cfg["api_key"],
         "anthropic-version": "2023-06-01",
         "content-type": "application/json",
     }
     base = cfg.get("base_url") or "https://api.anthropic.com/v1"
-    if cfg.get("_json_schema") and urlparse(base).hostname == "api.anthropic.com" and (
-        cfg["model"].startswith(("claude-sonnet-4-5", "claude-sonnet-4-6", "claude-opus-4-5", "claude-opus-4-6", "claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5"))
-    ):
-        payload["output_config"] = {"format": {"type": "json_schema", "schema": cfg["_json_schema"]}}
+    official = urlparse(base).hostname == "api.anthropic.com"
+    if cfg.get("_json_schema") and official and model.startswith(_SCHEMA_OK):
+        payload.setdefault("output_config", {})["format"] = {"type": "json_schema", "schema": cfg["_json_schema"]}
+    if official and model.startswith(_FALLBACK_OK):
+        # A safety decline is retried on the model Anthropic picks for its category.
+        headers["anthropic-beta"] = "server-side-fallback-2026-07-01"
+        payload["fallbacks"] = "default"
     if not raw and base.rstrip("/").startswith("https://api.anthropic.com"):
         # Automatic prompt caching: the breakpoint follows the conversation. A
         # custom proxy may reject the field, so only the official host gets it.
